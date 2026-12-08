@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "llamacpp": {
+    "release_tag": "v1.1.1",
+    "build_tag": "b12977"
+  },
+  "tei": {
+    "version": "1.10.1",
+    "cpu_image": "ghcr.io/huggingface/text-embeddings-inference:cpu-1.10.1",
+    "cpu_digest": "sha256:dea45f2894045c6679a26d2327944311ca89bc06e6f4eecfd160937ce63e1896",
+    "gpu_images_by_sm": {
+      "75": "ghcr.io/huggingface/text-embeddings-inference:turing-1.10.1",
+      "80": "ghcr.io/huggingface/text-embeddings-inference:1.10.1",
+      "86": "ghcr.io/huggingface/text-embeddings-inference:86-1.10.1",
+      "89": "ghcr.io/huggingface/text-embeddings-inference:89-1.10.1",
+      "90": "ghcr.io/huggingface/text-embeddings-inference:hopper-1.10.1",
+      "100": "ghcr.io/huggingface/text-embeddings-inference:100-1.10.1",
+      "120": "ghcr.io/huggingface/text-embeddings-inference:120-1.10.1"
+    },
+    "gpu_digests_by_sm": {
+      "75": "sha256:cf778a90b2d83919a66861e94b233a83801aa0e49f74c3b6cdce3f518aee0f39",
+      "80": "sha256:7364d55d787997d2e91fbaaf388ede3865148dd7d1758f73b91ce936e4cb4e8f",
+      "86": "sha256:df04732a2f24202b8d3166f334ece3cbee55707ef0927d8b4a3fb7b8fe605f6d",
+      "89": "sha256:e8ede1a4110a322063da9ecf6e1f108658da9bd06502015410356ff29eb0731e",
+      "90": "sha256:c9cca5eafa9e4032638389da9a72542009a656bfea1824fc5580b075444a4ef1",
+      "100": "sha256:7add5b90b711c922d359d92138b944213f54b0bdb5ce1a2551e752214959a794",
+      "120": "sha256:c5336282ecbe204387cdc9f869caf9484f7949efb10ba17671ee80abc7022f0c"
+    },
+    "default_gpu_image": "ghcr.io/huggingface/text-embeddings-inference:89-1.10.1",
+    "default_gpu_digest": "sha256:e8ede1a4110a322063da9ecf6e1f108658da9bd06502015410356ff29eb0731e"
+  },
+  "vllm": {
+    "version": "0.34.0",
+    "docker_image": "vllm/vllm-openai:v0.34.0",
+    "digest": "sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1",
+    "amd64_digest": "sha256:cf5b2fdd087eb4f6d261736967cc5cde974bd22ff4df50365f8fa419b6b4c484"
+  },
+  "onnxruntime": {
+    "version": "1.32.0",
+    "status": "deferred"
+  }
+}

@@ -1,0 +1,122 @@
+{
+  "schema_version": 1,
+  "runtimes": {
+    "geru": {
+      "status": "active",
+      "description": "GERu standalone embedding runtime (.geru v0.1 / Q8_0.gguf)",
+      "supported_models": ["harrier", "qwen3_4b", "qwen3_8b"]
+    },
+    "llamacpp": {
+      "status": "active",
+      "description": "llama.cpp v1.1.1 (b12977) Q8_0 GGUF reference runtime (local HTTP server + native llama-bench)",
+      "supported_models": ["harrier", "qwen3_4b", "qwen3_8b"]
+    },
+    "onnxruntime_cpu": {
+      "status": "deferred",
+      "description": "ONNX Runtime CPU execution provider",
+      "reason": "Deferred: ONNX export requires >2 GiB external-data protobuf handling and 16 GiB+ host RAM on 4B-8B+ models; incompatible with bounded-RAM desktop edge targets.",
+      "supported_models": ["harrier"]
+    }
+  },
+  "parity_policy": {
+    "oracle_backend": "pytorch_safetensors",
+    "timed_in_speed_benchmarks": false,
+    "strict_gates": true,
+    "note": "PyTorch + HF Safetensors serves strictly as the Ground-Truth Numerical Oracle for cosine similarity and MTEB/BEIR retrieval accuracy gates. It is never timed against compiled C++/Rust runtimes."
+  },
+  "model_capabilities": {
+    "harrier": {
+      "min_host_ram_mib": 2048,
+      "default_max_vram_mb": "auto",
+      "supports_runtimes": ["geru", "llamacpp"]
+    },
+    "qwen3_4b": {
+      "min_host_ram_mib": 6144,
+      "default_max_vram_mb": "auto",
+      "supports_runtimes": ["geru", "llamacpp"]
+    },
+    "qwen3_8b": {
+      "min_host_ram_mib": 12288,
+      "default_max_vram_mb": "auto",
+      "supports_runtimes": ["geru", "llamacpp"]
+    }
+  },
+  "suites": {
+    "smoke": {
+      "description": "Fast single-pass build/functionality sanity check with Cold-Start TTFE measurement (warmup=0, reps=1).",
+      "mode": "smoke",
+      "models": ["harrier"],
+      "runtimes": ["geru", "llamacpp"],
+      "max_vram_mb": "auto",
+      "max_ram_mb": "auto",
+      "tokens": "32",
+      "warmup": 0,
+      "reps": 1,
+      "stage_profile": false
+    },
+    "profile": {
+      "description": "Single-runtime GERu deep diagnostic: 11-stage RDTSC latency breakdown, thread-pool load-balance variance, and AsyncProfiler flamegraph.",
+      "mode": "profile",
+      "models": ["harrier", "qwen3_4b"],
+      "runtimes": ["geru"],
+      "max_vram_mb": "auto",
+      "max_ram_mb": "auto",
+      "tokens": "32,512",
+      "warmup": 1,
+      "reps": 5,
+      "stage_profile": true
+    },
+    "ablation": {
+      "description": "Controlled factor-isolation studies: kernels (K1..K5), container format (F1..F3), and layer/ring-buffer streaming (S1..S6).",
+      "mode": "ablation",
+      "study": "all",
+      "models": ["harrier", "qwen3_4b"],
+      "runtimes": ["geru", "llamacpp"],
+      "max_vram_mb": "auto",
+      "max_ram_mb": "auto",
+      "tokens": "32,512",
+      "warmup": 1,
+      "reps": 5,
+      "stage_profile": false
+    },
+    "compare": {
+      "description": "Warm vs. cold-start 8-bit vs. 8-bit head-to-head runtime comparison (GERu vs. llama.cpp + native llama-bench) across memory residency caps.",
+      "mode": "compare",
+      "models": ["harrier", "qwen3_4b", "qwen3_8b"],
+      "runtimes": ["geru", "llamacpp"],
+      "max_vram_mb": "auto",
+      "max_ram_mb": "auto",
+      "tokens": "32,512",
+      "warmup": 1,
+      "reps": 5,
+      "stage_profile": false
+    },
+    "cold": {
+      "description": "True cold-start TTFE comparison (5 fresh isolated process spawns per cell with per-spawn OS page-cache eviction).",
+      "mode": "cold",
+      "models": ["harrier", "qwen3_4b", "qwen3_8b"],
+      "runtimes": ["geru", "llamacpp"],
+      "max_vram_mb": "auto",
+      "max_ram_mb": "auto",
+      "tokens": "32,512",
+      "warmup": 0,
+      "reps": 5,
+      "cooldown_secs": 3,
+      "stage_profile": false
+    },
+    "report": {
+      "description": "Full public-report reproduction: SHA-256 dataset & model verification, Golden Oracle verification, strict parity gates, compare, cold, full ablation, and profile.",
+      "modes": ["compare", "cold", "ablation", "profile"],
+      "study": "all",
+      "models": ["harrier", "qwen3_4b", "qwen3_8b"],
+      "runtimes": ["geru", "llamacpp"],
+      "max_vram_mb": "auto",
+      "max_ram_mb": "auto",
+      "tokens": "32,512",
+      "warmup": 1,
+      "reps": 5,
+      "stage_profile": true,
+      "parity_strict": true
+    }
+  }
+}

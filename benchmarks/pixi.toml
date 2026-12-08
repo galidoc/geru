@@ -1,0 +1,52 @@
+[workspace]
+name = "geru-benchmarks"
+version = "0.1.0"
+description = "Self-contained PyTorch Golden Oracle, Q8_0 vs. GERu parity, and reproducible hardware benchmarking suite."
+channels = ["conda-forge"]
+platforms = ["win-64", "linux-64", "osx-arm64"]
+
+[dependencies]
+python = "3.11.*"
+pip = ">=24.0"
+rust = ">=1.85"
+shaderc = ">=2025.0"
+spirv-tools = ">=2025.0"
+
+[pypi-dependencies]
+torch = ">=2.5,<2.10"
+transformers = ">=4.51,<5.0"
+safetensors = ">=0.4"
+huggingface-hub = ">=0.27"
+tokenizers = ">=0.21"
+gguf = ">=0.16"
+sentencepiece = ">=0.2"
+protobuf = ">=4.25"
+numpy = ">=1.26,<3.0"
+scipy = ">=1.13"
+datasets = ">=3.0"
+psutil = ">=6.0"
+mteb = ">=2.0"
+
+[tasks]
+preflight = "python scripts/run_bench.py --preflight-only"
+bench = "python scripts/run_bench.py"
+setup = "python scripts/provision_llamacpp.py"
+prepare-datasets = "python scripts/prepare_datasets.py"
+verify-datasets = "python scripts/prepare_datasets.py --verify-only"
+prepare-models = "python scripts/prepare_models.py"
+verify-models = "python scripts/prepare_models.py --verify-only"
+build-corpus = "python scripts/build_corpus.py"
+oracle = "python scripts/generate_oracle.py"
+parity-quick = "python scripts/run_repro.py --stage parity --quick"
+parity = "python scripts/run_repro.py --stage parity"
+smoke = "python scripts/run_repro.py --stage bench --suite smoke"
+profile = "python scripts/run_repro.py --stage bench --suite profile"
+ablation = "python scripts/run_repro.py --stage bench --suite ablation"
+compare = "python scripts/run_repro.py --stage bench --suite compare"
+cold = "python scripts/run_repro.py --stage bench --suite cold"
+bench-memory = "python scripts/run_repro.py --stage bench-memory"
+report = "python scripts/run_repro.py --suite report"
+repro-quick = "python scripts/run_repro.py --quick"
+repro = "python scripts/run_repro.py"
+bench-cpu = "python scripts/run_bench.py --device cpu"
+bench-gpu = "python scripts/run_bench.py --device cuda"
