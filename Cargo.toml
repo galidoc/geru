@@ -25,6 +25,16 @@ cli-tools = ["dep:serde_json"]
 name = "geru"
 path = "src/main.rs"
 
+[[bin]]
+name = "geru-benchmark"
+path = "src/bin/geru_benchmark.rs"
+required-features = ["cli-tools"]
+
+[[bin]]
+name = "geru-parity"
+path = "src/bin/geru_parity.rs"
+required-features = ["cli-tools"]
+
 [dependencies]
 geru-format = { path = "crates/geru-format" }
 memmap2 = "0.9"
