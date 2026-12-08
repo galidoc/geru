@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/geru-format"]
+members = ["crates/geru-format", "tools/geru-pack"]
 resolver = "2"
 
 [package]

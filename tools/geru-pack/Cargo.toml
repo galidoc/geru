@@ -1,0 +1,24 @@
+[package]
+name = "geru-pack"
+version = "0.1.0"
+edition = "2021"
+authors = ["Irsyad Aminuddin"]
+license = "MPL-2.0"
+repository = "https://github.com/galidoc/geru"
+homepage = "https://galidoc.com"
+description = "Offline .geru multimodal model compiler, inspector, and cryptographic verifier"
+
+[lib]
+name = "geru_pack"
+path = "src/lib.rs"
+
+[[bin]]
+name = "geru-pack"
+path = "src/main.rs"
+
+[dependencies]
+geru-format = { path = "../../crates/geru-format" }
+geru = { path = "../..", default-features = false }
+memmap2 = "0.9"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
