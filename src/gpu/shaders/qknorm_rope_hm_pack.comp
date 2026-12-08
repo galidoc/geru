@@ -1,0 +1,268 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32Buf {
+    float data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32RoBuf {
+    float data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer U32RoBuf {
+    uint data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 2) writeonly buffer U16WoBuf {
+    uint16_t data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer U32WoBuf {
+    uint data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer Uvec2WoBuf {
+    uvec2 data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer Vec2Buf {
+    vec2 data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Vec2RoBuf {
+    vec2 data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Vec4RoBuf {
+    vec4 data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer Vec4WoBuf {
+    vec4 data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t q_ptr;
+    uint64_t k_tm_ptr;
+    uint64_t v_tm_ptr;
+    uint64_t k_hm_ptr;
+    uint64_t v_hm_ptr;
+    uint64_t q_norm_ptr;
+    uint64_t k_norm_ptr;
+    uint64_t cos_ptr;
+    uint64_t sin_ptr;
+    uint64_t q_pos_ptr;
+    uint M;
+    uint H_q;
+    uint H_kv;
+    uint head_dim;
+    uint kv_stride;
+    uint kv_write_offset;
+    uint pos_offset;
+    float eps;
+    uint flags;       // bit0: rope_neox, bit1: q_single_tok (final-layer N=1), bit2: write_kv_f16, bit3: kv_only, bit4: q_only
+    uint q_slice_pos; // rotary position for Q when q_single_tok != 0
+} pc;
+
+shared float smem_sq[32];
+shared float smem_inv_rms;
+
+void main() {
+    bool kv_only = (pc.flags & 8u) != 0u;
+    bool q_only = (pc.flags & 16u) != 0u;
+    uint h_idx = kv_only ? (pc.H_q + gl_WorkGroupID.x) : gl_WorkGroupID.x;
+    uint p = gl_WorkGroupID.y;
+    bool q_single = (pc.flags & 2u) != 0u;
+    bool is_q = (h_idx < pc.H_q);
+    if (p >= pc.M || h_idx >= pc.H_q + pc.H_kv || (q_single && is_q && p > 0u) || (kv_only && is_q) || (q_only && !is_q)) {
+        return;
+    }
+
+    uint lane = gl_LocalInvocationID.x;
+    uint head_dim = pc.head_dim;
+    uint half_dim = head_dim >> 1u;
+    bool neox = (pc.flags & 1u) != 0u;
+    bool write_kv_f16 = (pc.flags & 4u) != 0u;
+
+    bool has_q_pos = !(q_single && is_q) && (pc.q_pos_ptr != uint64_t(0));
+    uint64_t q_pos_addr = has_q_pos ? (pc.q_pos_ptr + uint64_t(p) * uint64_t(4)) : pc.cos_ptr;
+    uint q_pos_loaded = U32RoBuf(q_pos_addr).data[0];
+    uint pos = (q_single && is_q)
+        ? pc.q_slice_pos
+        : (pc.pos_offset + (has_q_pos ? q_pos_loaded : p));
+
+    uint64_t cs_bytes = uint64_t(pos) * uint64_t(half_dim) * uint64_t(4);
+    F32RoBuf cos_buf = F32RoBuf(pc.cos_ptr + cs_bytes);
+    F32RoBuf sin_buf = F32RoBuf(pc.sin_ptr + cs_bytes);
+
+    uint64_t norm_ptr = is_q ? pc.q_norm_ptr : pc.k_norm_ptr;
+    bool has_norm = (norm_ptr != uint64_t(0));
+    F32RoBuf gamma_buf = F32RoBuf(has_norm ? norm_ptr : pc.cos_ptr);
+
+    uint p_src = (q_single && is_q) ? 0u : p;
+    uint64_t src_bytes = is_q
+        ? (uint64_t(p_src) * uint64_t(pc.H_q) + uint64_t(h_idx)) * uint64_t(head_dim) * uint64_t(4)
+        : (uint64_t(p) * uint64_t(pc.H_kv) + uint64_t(h_idx - pc.H_q)) * uint64_t(head_dim) * uint64_t(4);
+    uint64_t kv_elem_bytes = write_kv_f16 ? uint64_t(2) : uint64_t(4);
+    uint64_t dst_bytes = is_q
+        ? src_bytes
+        : (uint64_t(h_idx - pc.H_q) * uint64_t(pc.kv_stride) + uint64_t(pc.kv_write_offset + p)) * uint64_t(head_dim) * kv_elem_bytes;
+
+    F32Buf q_head = F32Buf(pc.q_ptr + src_bytes);
+    F32RoBuf k_in = F32RoBuf(pc.k_tm_ptr + src_bytes);
+    F32Buf k_out = F32Buf(pc.k_hm_ptr + dst_bytes);
+    U32WoBuf k_out_f16_u32 = U32WoBuf(pc.k_hm_ptr + dst_bytes);
+    U16WoBuf k_out_f16_u16 = U16WoBuf(pc.k_hm_ptr + dst_bytes);
+
+    float r0[8];
+    float r1[8];
+    float sum_sq = 0.0;
+
+    if (neox) {
+        uint iter = 0u;
+        for (uint i = lane; i < half_dim && iter < 8u; i += 32u, ++iter) {
+            uint idx0 = i;
+            uint idx1 = i + half_dim;
+            float x0 = is_q ? q_head.data[idx0] : k_in.data[idx0];
+            float x1 = is_q ? q_head.data[idx1] : k_in.data[idx1];
+            r0[iter] = x0;
+            r1[iter] = x1;
+            sum_sq += x0 * x0 + x1 * x1;
+        }
+    } else {
+        Vec2RoBuf q_in2 = Vec2RoBuf(pc.q_ptr + src_bytes);
+        Vec2RoBuf k_in2 = Vec2RoBuf(pc.k_tm_ptr + src_bytes);
+        uint iter = 0u;
+        for (uint i = lane; i < half_dim && iter < 8u; i += 32u, ++iter) {
+            vec2 pair = is_q ? q_in2.data[i] : k_in2.data[i];
+            r0[iter] = pair.x;
+            r1[iter] = pair.y;
+            sum_sq += dot(pair, pair);
+        }
+    }
+
+    float inv_rms = 1.0;
+    if (has_norm) {
+        float sub_sq = subgroupAdd(sum_sq);
+        if (gl_NumSubgroups == 1u) {
+            inv_rms = inversesqrt(sub_sq / float(head_dim) + pc.eps);
+        } else {
+            if (subgroupElect() && gl_SubgroupID < 32u) {
+                smem_sq[gl_SubgroupID] = sub_sq;
+            }
+            barrier();
+            if (lane == 0u) {
+                float total_sq = 0.0;
+                uint n_sub = min(gl_NumSubgroups, 32u);
+                for (uint s = 0u; s < n_sub; ++s) {
+                    total_sq += smem_sq[s];
+                }
+                smem_inv_rms = inversesqrt(total_sq / float(head_dim) + pc.eps);
+            }
+            barrier();
+            inv_rms = smem_inv_rms;
+        }
+    }
+
+    if (neox) {
+        bool k_f16_paired = !is_q && write_kv_f16 && ((head_dim & 3u) == 0u) && (gl_SubgroupSize == 32u);
+        uint n_iters = (half_dim + 31u) >> 5u;
+        for (uint iter = 0u; iter < n_iters && iter < 8u; ++iter) {
+            uint i = lane + (iter << 5u);
+            bool valid = (i < half_dim);
+            float x0 = valid ? r0[iter] : 0.0;
+            float x1 = valid ? r1[iter] : 0.0;
+            uint64_t g0_addr = (has_norm && valid) ? (norm_ptr + uint64_t(i) * uint64_t(4)) : pc.cos_ptr;
+            uint64_t g1_addr = (has_norm && valid) ? (norm_ptr + uint64_t(i + half_dim) * uint64_t(4)) : pc.cos_ptr;
+            float g0 = F32RoBuf(g0_addr).data[0];
+            float g1 = F32RoBuf(g1_addr).data[0];
+            if (has_norm && valid) {
+                x0 = x0 * inv_rms * g0;
+                x1 = x1 * inv_rms * g1;
+            }
+            float c = valid ? cos_buf.data[i] : 1.0;
+            float s = valid ? sin_buf.data[i] : 0.0;
+            float rx0 = x0 * c - x1 * s;
+            float rx1 = x0 * s + x1 * c;
+            if (is_q) {
+                if (valid) {
+                    q_head.data[i] = rx0;
+                    q_head.data[i + half_dim] = rx1;
+                }
+            } else if (!write_kv_f16) {
+                if (valid) {
+                    k_out.data[i] = rx0;
+                    k_out.data[i + half_dim] = rx1;
+                }
+            } else if (k_f16_paired) {
+                float c0 = clamp(rx0, -65504.0, 65504.0);
+                float c0_p = subgroupShuffleXor(c0, 1u);
+                float c1 = clamp(rx1, -65504.0, 65504.0);
+                float c1_p = subgroupShuffleXor(c1, 1u);
+                if ((lane & 1u) == 0u && valid && (i + 1u) < half_dim) {
+                    k_out_f16_u32.data[i >> 1u] = packHalf2x16(vec2(c0, c0_p));
+                    k_out_f16_u32.data[(i + half_dim) >> 1u] = packHalf2x16(vec2(c1, c1_p));
+                }
+            } else if (valid) {
+                k_out_f16_u16.data[i] = uint16_t(packHalf2x16(vec2(clamp(rx0, -65504.0, 65504.0), 0.0)) & 0xFFFFu);
+                k_out_f16_u16.data[i + half_dim] = uint16_t(packHalf2x16(vec2(clamp(rx1, -65504.0, 65504.0), 0.0)) & 0xFFFFu);
+            }
+        }
+    } else {
+        Vec2RoBuf gamma2 = Vec2RoBuf(has_norm ? norm_ptr : pc.cos_ptr);
+        Vec2Buf q_out2 = Vec2Buf(pc.q_ptr + src_bytes);
+        Vec2Buf k_out2 = Vec2Buf(pc.k_hm_ptr + dst_bytes);
+        uint iter = 0u;
+        for (uint i = lane; i < half_dim && iter < 8u; i += 32u, ++iter) {
+            float x0 = r0[iter];
+            float x1 = r1[iter];
+            vec2 g2 = gamma2.data[i];
+            if (has_norm) {
+                x0 = x0 * inv_rms * g2.x;
+                x1 = x1 * inv_rms * g2.y;
+            }
+            float c = cos_buf.data[i];
+            float s = sin_buf.data[i];
+            vec2 rotated = vec2(x0 * c - x1 * s, x0 * s + x1 * c);
+            if (is_q) {
+                q_out2.data[i] = rotated;
+            } else if (write_kv_f16) {
+                k_out_f16_u32.data[i] = packHalf2x16(clamp(rotated, -65504.0, 65504.0));
+            } else {
+                k_out2.data[i] = rotated;
+            }
+        }
+    }
+
+    if (!is_q) {
+        if (write_kv_f16) {
+            if ((head_dim & 3u) == 0u) {
+                uint hd4 = head_dim >> 2u;
+                Vec4RoBuf v_in4 = Vec4RoBuf(pc.v_tm_ptr + src_bytes);
+                Uvec2WoBuf v_out_f16_2 = Uvec2WoBuf(pc.v_hm_ptr + dst_bytes);
+                for (uint d = lane; d < hd4; d += 32u) {
+                    vec4 vc = clamp(v_in4.data[d], -65504.0, 65504.0);
+                    v_out_f16_2.data[d] = uvec2(packHalf2x16(vc.xy), packHalf2x16(vc.zw));
+                }
+            } else {
+                F32RoBuf v_in = F32RoBuf(pc.v_tm_ptr + src_bytes);
+                U16WoBuf v_out_f16_1 = U16WoBuf(pc.v_hm_ptr + dst_bytes);
+                for (uint d = lane; d < head_dim; d += 32u) {
+                    v_out_f16_1.data[d] = uint16_t(packHalf2x16(vec2(clamp(v_in.data[d], -65504.0, 65504.0), 0.0)) & 0xFFFFu);
+                }
+            }
+        } else if ((head_dim & 3u) == 0u) {
+            uint hd4 = head_dim >> 2u;
+            Vec4RoBuf v_in4 = Vec4RoBuf(pc.v_tm_ptr + src_bytes);
+            Vec4WoBuf v_out4 = Vec4WoBuf(pc.v_hm_ptr + dst_bytes);
+            for (uint d = lane; d < hd4; d += 32u) {
+                v_out4.data[d] = v_in4.data[d];
+            }
+        } else {
+            F32RoBuf v_in = F32RoBuf(pc.v_tm_ptr + src_bytes);
+            F32Buf v_out = F32Buf(pc.v_hm_ptr + dst_bytes);
+            for (uint d = lane; d < head_dim; d += 32u) {
+                v_out.data[d] = v_in.data[d];
+            }
+        }
+    }
+}

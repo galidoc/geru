@@ -1,0 +1,240 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_integer_dot_product : require
+
+// WDDM-safe shared-memory tiled fallback GEMM (TILE_M=64, TILE_N=64, 256 threads).
+// type_id: 0=F32, 1=F16, 2=BF16, 3=Q8_0 (tiled DP4A using safe 2-byte U16RoBuf loads).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer U32RoBuf {
+    uint data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer U16RoBuf {
+    uint16_t data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32RoBuf {
+    float data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32Buf {
+    float data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t w_ptr;
+    uint64_t x_f32_ptr;
+    uint64_t x_q8_ptr;
+    uint64_t bias_ptr;
+    uint64_t out_ptr;
+    uint M;
+    uint N;
+    uint K;
+    uint type_id;
+    uint flags;
+} pc;
+
+// Total SMEM = 10,240 bytes (+1 stride avoids SMEM bank conflicts).
+shared uint smem_xq[2][64][9];
+shared float smem_xd[2][64];
+shared uint smem_w[2][64][9];
+shared float smem_wd[2][64];
+
+void main() {
+    uint n_base = gl_WorkGroupID.x * 64u;
+    uint m_base = gl_WorkGroupID.y * 64u;
+    if (m_base >= pc.M || n_base >= pc.N) {
+        return;
+    }
+
+    uint tid = gl_LocalInvocationID.x;
+    uint row_thread = tid >> 4u; // 0..15 (rows strided by 16 for SMEM broadcast)
+    uint col_thread = tid & 15u; // 0..15 (cols strided by 16 for bank-free SMEM & coalesced store)
+
+    float acc[4][4];
+    for (uint i = 0u; i < 4u; ++i) {
+        for (uint j = 0u; j < 4u; ++j) {
+            acc[i][j] = 0.0;
+        }
+    }
+
+    if (pc.type_id == 3u) {
+        // Q8_0: 34-byte blocks ([uint16_t d_f16, int8_t[32] qs]); X is BlockQ8_1 (40-byte stride).
+        uint n_blocks = pc.K >> 5u;
+        uint64_t w_row_bytes = uint64_t(n_blocks) * uint64_t(34u);
+        uint64_t x_row_bytes = uint64_t(n_blocks) * uint64_t(40u);
+
+        uint load_row_sub = tid >> 4u;       // 0..15
+        uint load_bk = (tid >> 3u) & 1u;     // 0..1
+        uint load_u = tid & 7u;              // 0..7
+
+        for (uint b_base = 0u; b_base < n_blocks; b_base += 2u) {
+            uint gb = b_base + load_bk;
+            bool b_valid = gb < n_blocks;
+
+            for (uint it = 0u; it < 4u; ++it) {
+                uint local_m = it * 16u + load_row_sub;
+                uint gm = m_base + local_m;
+                uint xq_val = 0u;
+                float xd_val = 0.0;
+                if (gm < pc.M && b_valid) {
+                    U32RoBuf xb = U32RoBuf(
+                        pc.x_q8_ptr + uint64_t(gm) * x_row_bytes + uint64_t(gb) * uint64_t(40u)
+                    );
+                    xq_val = xb.data[load_u];
+                    if (load_u == 0u) {
+                        xd_val = uintBitsToFloat(xb.data[8]);
+                    }
+                }
+                smem_xq[load_bk][local_m][load_u] = xq_val;
+                if (load_u == 0u) {
+                    smem_xd[load_bk][local_m] = xd_val;
+                }
+
+                uint local_n = it * 16u + load_row_sub;
+                uint gn = n_base + local_n;
+                uint wq_val = 0u;
+                float wd_val = 0.0;
+                if (gn < pc.N && b_valid) {
+                    U16RoBuf wb = U16RoBuf(
+                        pc.w_ptr + uint64_t(gn) * w_row_bytes + uint64_t(gb) * uint64_t(34u)
+                    );
+                    uint16_t lo = wb.data[1u + load_u * 2u];
+                    uint16_t hi = wb.data[2u + load_u * 2u];
+                    wq_val = uint(lo) | (uint(hi) << 16u);
+                    if (load_u == 0u) {
+                        wd_val = unpackHalf2x16(uint(wb.data[0])).x;
+                    }
+                }
+                smem_w[load_bk][local_n][load_u] = wq_val;
+                if (load_u == 0u) {
+                    smem_wd[load_bk][local_n] = wd_val;
+                }
+            }
+            barrier();
+
+            uint bk_limit = min(2u, n_blocks - b_base);
+            for (uint bk = 0u; bk < bk_limit; ++bk) {
+                int idot[4][4];
+                for (uint i = 0u; i < 4u; ++i) {
+                    for (uint j = 0u; j < 4u; ++j) {
+                        idot[i][j] = 0;
+                    }
+                }
+                for (uint u = 0u; u < 8u; ++u) {
+                    uint xv[4];
+                    uint wv[4];
+                    for (uint i = 0u; i < 4u; ++i) {
+                        xv[i] = smem_xq[bk][row_thread + i * 16u][u];
+                    }
+                    for (uint j = 0u; j < 4u; ++j) {
+                        wv[j] = smem_w[bk][col_thread + j * 16u][u];
+                    }
+                    for (uint i = 0u; i < 4u; ++i) {
+                        for (uint j = 0u; j < 4u; ++j) {
+                            idot[i][j] = dotPacked4x8AccSatEXT(int(wv[j]), int(xv[i]), idot[i][j]);
+                        }
+                    }
+                }
+                float dx[4];
+                float dw[4];
+                for (uint i = 0u; i < 4u; ++i) {
+                    dx[i] = smem_xd[bk][row_thread + i * 16u];
+                }
+                for (uint j = 0u; j < 4u; ++j) {
+                    dw[j] = smem_wd[bk][col_thread + j * 16u];
+                }
+                for (uint i = 0u; i < 4u; ++i) {
+                    for (uint j = 0u; j < 4u; ++j) {
+                        acc[i][j] += float(idot[i][j]) * dx[i] * dw[j];
+                    }
+                }
+            }
+            barrier();
+        }
+    } else {
+        // Tiled float path (64x64x16) for F32 (0), F16 (1), and BF16 (2).
+        uint elem_bytes = (pc.type_id == 0u) ? 4u : 2u;
+        uint64_t row_stride_k4 = uint64_t(pc.K) * uint64_t(4u);
+        uint64_t w_row_stride = uint64_t(pc.K) * uint64_t(elem_bytes);
+
+        for (uint k_base = 0u; k_base < pc.K; k_base += 16u) {
+            for (uint s = 0u; s < 4u; ++s) {
+                uint idx = s * 256u + tid;
+                uint local_rc = idx >> 4u; // 0..63
+                uint lk = idx & 15u;       // 0..15
+                uint gk = k_base + lk;
+
+                uint gm = m_base + local_rc;
+                float xval = 0.0;
+                if (gm < pc.M && gk < pc.K) {
+                    xval = F32RoBuf(pc.x_f32_ptr + uint64_t(gm) * row_stride_k4).data[gk];
+                }
+                smem_xq[lk >> 3u][local_rc][lk & 7u] = floatBitsToUint(xval);
+
+                uint gn = n_base + local_rc;
+                float wval = 0.0;
+                if (gn < pc.N && gk < pc.K) {
+                    uint64_t w_row_ptr = pc.w_ptr + uint64_t(gn) * w_row_stride;
+                    if (pc.type_id == 0u) {
+                        wval = F32RoBuf(w_row_ptr).data[gk];
+                    } else if (pc.type_id == 1u) {
+                        wval = unpackHalf2x16(uint(U16RoBuf(w_row_ptr).data[gk])).x;
+                    } else {
+                        wval = uintBitsToFloat(uint(U16RoBuf(w_row_ptr).data[gk]) << 16u);
+                    }
+                }
+                smem_w[lk >> 3u][local_rc][lk & 7u] = floatBitsToUint(wval);
+            }
+            barrier();
+
+            uint k_limit = min(16u, pc.K - k_base);
+            for (uint lk = 0u; lk < k_limit; ++lk) {
+                uint bk = lk >> 3u;
+                uint lu = lk & 7u;
+                float xv[4];
+                float wv[4];
+                for (uint i = 0u; i < 4u; ++i) {
+                    xv[i] = uintBitsToFloat(smem_xq[bk][row_thread + i * 16u][lu]);
+                }
+                for (uint j = 0u; j < 4u; ++j) {
+                    wv[j] = uintBitsToFloat(smem_w[bk][col_thread + j * 16u][lu]);
+                }
+                for (uint i = 0u; i < 4u; ++i) {
+                    for (uint j = 0u; j < 4u; ++j) {
+                        acc[i][j] += xv[i] * wv[j];
+                    }
+                }
+            }
+            barrier();
+        }
+    }
+
+    bool add_res = (pc.flags & 1u) != 0u;
+    bool has_bias = pc.bias_ptr != uint64_t(0);
+
+    for (uint i = 0u; i < 4u; ++i) {
+        uint gm = m_base + row_thread + i * 16u;
+        if (gm < pc.M) {
+            F32Buf out_row = F32Buf(pc.out_ptr + uint64_t(gm) * uint64_t(pc.N) * uint64_t(4u));
+            for (uint j = 0u; j < 4u; ++j) {
+                uint gn = n_base + col_thread + j * 16u;
+                if (gn < pc.N) {
+                    float val = acc[i][j];
+                    uint64_t bias_addr = has_bias ? (pc.bias_ptr + uint64_t(gn) * uint64_t(4u)) : pc.w_ptr;
+                    float b_val = F32RoBuf(bias_addr).data[0];
+                    if (has_bias) {
+                        val += b_val;
+                    }
+                    if (add_res) {
+                        val += out_row.data[gn];
+                    }
+                    out_row.data[gn] = val;
+                }
+            }
+        }
+    }
+}

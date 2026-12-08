@@ -1,0 +1,139 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32RoBuf {
+    float data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer F32WoBuf {
+    float data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer U32WoBuf {
+    uint data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t gate_ptr;
+    uint64_t up_ptr;
+    uint64_t out_f32_ptr;
+    uint64_t out_q8_ptr;
+    uint M;
+    uint D_ffn;
+    uint flags; // bit0=write_q8_1, bit1=write_f32, bit2=ffn_glu_tanh
+    uint _pad;
+} pc;
+
+float round_away_zero(float v) {
+    return (v >= 0.0) ? floor(v + 0.5) : -floor(-v + 0.5);
+}
+
+float eval_act(float g, float u, bool use_tanh_gelu) {
+    if (use_tanh_gelu) {
+        float g3 = g * g * g;
+        float inner = g + 0.044715 * g3;
+        float v = clamp(0.7978845608028654 * inner, -12.0, 12.0);
+        float t = tanh(v);
+        return (0.5 * g * (1.0 + t)) * u;
+    } else {
+        float act = (g < -40.0) ? 0.0 : (g / (1.0 + exp(-g)));
+        return act * u;
+    }
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.M) {
+        return;
+    }
+
+    uint tid = gl_LocalInvocationID.x;
+    uint D = pc.D_ffn;
+    uint64_t row_bytes = uint64_t(row) * uint64_t(D) * uint64_t(4);
+    bool do_q8 = (pc.flags & 1u) != 0u && ((D & 31u) == 0u);
+    bool do_f32 = (pc.flags & 2u) != 0u;
+    bool use_tanh = (pc.flags & 4u) != 0u;
+
+    F32RoBuf gate_buf = F32RoBuf(pc.gate_ptr + row_bytes);
+    F32RoBuf up_buf = F32RoBuf(pc.up_ptr + row_bytes);
+    F32WoBuf out_f32 = F32WoBuf(pc.out_f32_ptr + row_bytes);
+
+    if (do_q8 && gl_SubgroupSize == 32u) {
+        uint warp_id = tid >> 5u;
+        uint lane = tid & 31u;
+        uint b = gl_WorkGroupID.y * 8u + warp_id;
+        uint n_blocks = D >> 5u;
+        if (b >= n_blocks) {
+            return;
+        }
+        uint k = (b << 5u) + lane;
+        float val = eval_act(gate_buf.data[k], up_buf.data[k], use_tanh);
+        if (do_f32) {
+            out_f32.data[k] = val;
+        }
+        float amax = subgroupMax(abs(val));
+        float d = amax / 127.0;
+        float id = (amax > 0.0) ? (127.0 / amax) : 0.0;
+        int q = clamp(int(round_away_zero(val * id)), -127, 127);
+        int s = subgroupAdd(q);
+
+        uint qb = uint(q & 0xFF);
+        uint base_lane = lane & ~3u;
+        uint q0 = subgroupShuffle(qb, base_lane + 0u);
+        uint q1 = subgroupShuffle(qb, base_lane + 1u);
+        uint q2 = subgroupShuffle(qb, base_lane + 2u);
+        uint q3 = subgroupShuffle(qb, base_lane + 3u);
+
+        U32WoBuf out_q8 = U32WoBuf(pc.out_q8_ptr + (uint64_t(row) * uint64_t(n_blocks) + uint64_t(b)) * uint64_t(40));
+        if ((lane & 3u) == 0u) {
+            out_q8.data[lane >> 2u] = q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
+        }
+        if (lane == 0u) {
+            out_q8.data[8] = floatBitsToUint(d);
+            out_q8.data[9] = uint(s);
+        }
+    } else if (do_q8) {
+        uint n_blocks = D >> 5u;
+        uint b = gl_WorkGroupID.y * 256u + tid;
+        if (b >= n_blocks) {
+            return;
+        }
+        U32WoBuf out_q8 = U32WoBuf(pc.out_q8_ptr + (uint64_t(row) * uint64_t(n_blocks) + uint64_t(b)) * uint64_t(40));
+        uint base_k = b << 5u;
+        float vals[32];
+        float amax = 0.0;
+        for (uint j = 0u; j < 32u; ++j) {
+            float v = eval_act(gate_buf.data[base_k + j], up_buf.data[base_k + j], use_tanh);
+            vals[j] = v;
+            if (do_f32) {
+                out_f32.data[base_k + j] = v;
+            }
+            amax = max(amax, abs(v));
+        }
+        float d = amax / 127.0;
+        float id = (amax > 0.0) ? (127.0 / amax) : 0.0;
+        int s = 0;
+        for (uint u = 0u; u < 8u; ++u) {
+            uint packed = 0u;
+            for (uint j = 0u; j < 4u; ++j) {
+                int q = clamp(int(round_away_zero(vals[u * 4u + j] * id)), -127, 127);
+                s += q;
+                packed |= uint(q & 0xFF) << (j * 8u);
+            }
+            out_q8.data[u] = packed;
+        }
+        out_q8.data[8] = floatBitsToUint(d);
+        out_q8.data[9] = uint(s);
+    } else if (do_f32) {
+        uint k = gl_WorkGroupID.y * 256u + tid;
+        if (k < D) {
+            out_f32.data[k] = eval_act(gate_buf.data[k], up_buf.data[k], use_tanh);
+        }
+    }
+}

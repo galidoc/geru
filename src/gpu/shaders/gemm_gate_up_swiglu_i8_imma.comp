@@ -1,0 +1,1075 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#ifdef SHADER_CLOCK_PROFILE
+#extension GL_ARB_shader_clock : require
+#extension GL_EXT_shader_atomic_int64 : require
+#endif
+
+// Hardware Tensor Core (`VK_KHR_cooperative_matrix` 16x16x32 SINT8->SINT32 IMMA)
+// Fused Gate + Up + SwiGLU/GeLU + Dynamic Symmetric int8 Epilogue.
+// Consumes `FfnGateUpTwin` (`is_twin`), `GpuTcI8Group128` (`is_g128`), or `GpuTcI8Row` weights
+// with double-buffered SMEM (`DOUBLE_BUFFER=1`) overlapping GMEM loads with IMMA,
+// fast hardware SFU `exp2` SwiGLU (`x / (1 + exp2(-x * log2(e)))`), and
+// zero-roundtrip dynamic symmetric int8 (`[-127, 127]`) + float32 group-scale output.
+#ifndef BM
+#define BM 32u
+#endif
+#ifndef BN
+#define BN 128u
+#endif
+#ifndef BK
+#define BK 32u
+#endif
+#ifndef WARPS_M
+#define WARPS_M 2u
+#endif
+#ifndef WARPS_N
+#define WARPS_N 4u
+#endif
+#ifndef DOUBLE_BUFFER
+#define DOUBLE_BUFFER 1
+#endif
+
+#define WARPS_TOTAL (WARPS_M * WARPS_N)
+#define LOCAL_SIZE_X (WARPS_TOTAL * 32u)
+#define WM (BM / WARPS_M)
+#define WN (BN / WARPS_N)
+#define TM (WM / 16u)
+#define TN (WN / 16u)
+#define BK_BLOCKS (BK / 32u)
+#define TK (BK / 32u)
+#define BK_U4 (BK / 16u)
+#define BK_PAD_U4 (BK_U4 + 1u)
+#define A_STAGE_U4 (BM * BK_PAD_U4)
+#define B_STAGE_U4 (BN * BK_PAD_U4)
+#define A_U4_TOTAL (BM * BK_U4)
+#define B_U4_TOTAL ((BN / 16u) * BK_BLOCKS * 32u)
+#define B2_U4_TOTAL (B_U4_TOTAL * 2u)
+#define A_ITERS ((A_U4_TOTAL + LOCAL_SIZE_X - 1u) / LOCAL_SIZE_X)
+#define B2_ITERS ((B2_U4_TOTAL + LOCAL_SIZE_X - 1u) / LOCAL_SIZE_X)
+#if DOUBLE_BUFFER
+#define NUM_STAGES 2u
+#else
+#define NUM_STAGES 1u
+#endif
+
+layout(local_size_x = LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Uvec4RoBuf {
+    uvec4 data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 16) writeonly buffer Uvec4WoBuf {
+    uvec4 data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer U16RoBuf {
+    uint16_t data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32RoBuf {
+    float data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer F32WoBuf {
+    float data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer U32WoBuf {
+    uint data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 16) writeonly buffer Vec4WoBuf {
+    vec4 data[];
+};
+#ifdef SHADER_CLOCK_PROFILE
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer U64Buf {
+    uint64_t data[];
+};
+#endif
+
+layout(push_constant) uniform PC {
+    uint64_t wg_ptr;
+    uint64_t wu_ptr;
+    uint64_t x_i8_ptr;    // [M, K] int8_t followed at ((M*K + 255) & ~255) by [M, n_act_groups] f32 scales
+    uint64_t out_f32_ptr; // optional F32 [M, N] output when (flags & 8) != 0
+    uint64_t out_q8_ptr;  // dynamic symmetric i8 [M, N] + f32 scales at ((M*N + 255) & ~255) when (flags & 4) != 0
+    uint M;
+    uint N;               // d_ffn (% 16 == 0)
+    uint K;               // d_model (% 32 == 0)
+    // flags:
+    //   bit2  (4):    write_i8
+    //   bit3  (8):    write_f32
+    //   bit4  (16):   ffn_glu_tanh
+    //   bit6  (64):   is_g128 (GpuTcI8Group128)
+    //   bit7  (128):  is_twin (FfnGateUpTwin)
+    //   bit8  (256):  act_per_row
+    //   bit9  (512):  act_g128
+    //   bit10 (1024): act_g32
+    //   bit11 (2048): out_g32
+    //   bit12 (4096): apply_fwht_128
+    uint flags;
+#ifdef SHADER_CLOCK_PROFILE
+    uint64_t clock_prof_ptr;
+#endif
+} pc;
+
+shared uvec4 smem_A[NUM_STAGES * A_STAGE_U4];
+shared uvec4 smem_Bg[NUM_STAGES * B_STAGE_U4];
+shared uvec4 smem_Bu[NUM_STAGES * B_STAGE_U4];
+shared uvec4 smem_C[WARPS_TOTAL * 64u];
+
+float round_away_zero(float v) {
+    return (v >= 0.0) ? floor(v + 0.5) : ceil(v - 0.5);
+}
+
+vec4 subgroup_fwht_128(vec4 v) {
+    vec4 s1 = vec4(v.x + v.y, v.x - v.y, v.z + v.w, v.z - v.w);
+    vec4 s2 = vec4(s1.x + s1.z, s1.y + s1.w, s1.x - s1.z, s1.y - s1.w);
+    uint lane = gl_SubgroupInvocationID;
+    for (uint m = 1u; m < 32u; m <<= 1u) {
+        vec4 p = subgroupShuffleXor(s2, m);
+        s2 = ((lane & m) == 0u) ? (s2 + p) : (p - s2);
+    }
+    return s2 * 0.08838834764831844;
+}
+
+float eval_act_fast(float g, float u, bool use_tanh_gelu) {
+    if (use_tanh_gelu) {
+        float g3 = g * g * g;
+        float inner = g + 0.044715 * g3;
+        float v = clamp(0.7978845608028654 * inner, -12.0, 12.0);
+        float t = tanh(v);
+        return (0.5 * g * (1.0 + t)) * u;
+    } else {
+        float act = (g < -40.0) ? 0.0 : (g / (1.0 + exp2(-g * 1.4426950408889634)));
+        return act * u;
+    }
+}
+
+uvec4 fetch_a_i8_u4(uint m_base, uint k_base, uint idx) {
+    uint tm = idx / BK_U4;
+    uint k16 = idx % BK_U4;
+    uint gm = m_base + tm;
+    uint gk = k_base + (k16 << 4u);
+    if (gm < pc.M && gk < pc.K) {
+        uint64_t x_addr = pc.x_i8_ptr + uint64_t(gm) * uint64_t(pc.K) + uint64_t(gk);
+        return Uvec4RoBuf(x_addr).data[0];
+    }
+    return uvec4(0u);
+}
+
+uvec4 fetch_gu_i8_u4(
+    uint nt16,
+    uint r16,
+    uint kh,
+    uint b,
+    bool is_up,
+    bool is_g128,
+    bool is_twin
+) {
+    if (is_g128 || is_twin) {
+        uint k_g = b >> 2u;
+        uint k_sub = b & 3u;
+        uint n_k_groups = pc.K >> 7u;
+        uint64_t tile_idx = uint64_t(nt16) * uint64_t(n_k_groups) + uint64_t(k_g);
+        uint64_t st_base = is_twin
+            ? (pc.wg_ptr + tile_idx * uint64_t(4160u) + (is_up ? uint64_t(2080u) : uint64_t(0u)))
+            : ((is_up ? pc.wu_ptr : pc.wg_ptr) + tile_idx * uint64_t(2080u));
+        return Uvec4RoBuf(st_base + uint64_t(32u) + uint64_t(k_sub) * uint64_t(512u) + uint64_t(r16) * uint64_t(32u)).data[kh];
+    } else {
+        uint64_t base_ptr = is_up ? pc.wu_ptr : pc.wg_ptr;
+        uint64_t tile_base = base_ptr + uint64_t(nt16) * (uint64_t(64u) + uint64_t(pc.K) * uint64_t(16u));
+        return Uvec4RoBuf(tile_base + uint64_t(64u) + uint64_t(b) * uint64_t(512u) + uint64_t(r16) * uint64_t(32u)).data[kh];
+    }
+}
+
+void store_gu_b_u4(uint b_stage_off, uint idx2, uvec4 val) {
+    bool is_up = (idx2 >= B_U4_TOTAL);
+    uint idx = is_up ? (idx2 - B_U4_TOTAL) : idx2;
+    uint kh = idx & 1u;
+    uint r16 = (idx >> 1u) & 15u;
+    uint tb = idx >> 5u;
+    uint nt_local = tb / BK_BLOCKS;
+    uint bk_off = tb % BK_BLOCKS;
+    uint n_local = (nt_local << 4u) + r16;
+    uint k_u4_off = (bk_off << 1u) + kh;
+    uint off = b_stage_off + n_local * BK_PAD_U4 + k_u4_off;
+    if (is_up) {
+        smem_Bu[off] = val;
+    } else {
+        smem_Bg[off] = val;
+    }
+}
+
+#ifdef SHADER_CLOCK_PROFILE
+uint sink_u4(uvec4 v) {
+    return v.x ^ v.y ^ v.z ^ v.w;
+}
+#endif
+
+void main() {
+    uint m_tiles = (pc.M + BM - 1u) / BM;
+    uint n_tiles = (pc.N + BN - 1u) / BN;
+    uint wg_linear = gl_WorkGroupID.y * n_tiles + gl_WorkGroupID.x;
+    uint group_m = min(8u, m_tiles);
+    uint tiles_per_group = group_m * n_tiles;
+    uint group_idx = wg_linear / tiles_per_group;
+    uint first_m = group_idx * group_m;
+    uint cur_group_m = min(m_tiles - first_m, group_m);
+    uint in_group = wg_linear % tiles_per_group;
+    uint m_tile = first_m + (in_group % cur_group_m);
+    uint n_tile = in_group / cur_group_m;
+
+    uint m_base = m_tile * BM;
+    uint n_base = n_tile * BN;
+    if (m_base >= pc.M || n_base >= pc.N) {
+        return;
+    }
+
+    uint tid = gl_LocalInvocationID.x;
+    uint warp_id = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint warp_m = warp_id / WARPS_N;
+    uint warp_n = warp_id % WARPS_N;
+
+    uint n_blocks = pc.K >> 5u;
+    uint total_n16 = pc.N >> 4u;
+    uint nt16_base = n_base >> 4u;
+
+    bool write_i8 = (pc.flags & 4u) != 0u;
+    bool write_f32 = (pc.flags & 8u) != 0u;
+    bool apply_fwht_128 = (pc.flags & 4096u) != 0u && (BN == 128u) && ((pc.N & 127u) == 0u) && (gl_SubgroupSize == 32u);
+    bool use_tanh_gelu = (pc.flags & 16u) != 0u;
+    bool is_g128 = (pc.flags & 64u) != 0u;
+    bool is_twin = (pc.flags & 128u) != 0u;
+    bool is_g128_any = is_g128 || is_twin;
+    bool act_req_per_row = (pc.flags & 256u) != 0u;
+    bool act_req_g32 = (pc.flags & 1024u) != 0u;
+    bool act_g128 = !act_req_per_row && !act_req_g32 && ((pc.K & 127u) == 0u);
+    bool act_g32 = !act_req_per_row && !act_g128;
+    bool act_per_row = act_req_per_row;
+    bool use_f32_acc = !act_per_row || is_g128_any;
+
+    uint n_act_groups = act_g128 ? (pc.K >> 7u) : (act_g32 ? (pc.K >> 5u) : 1u);
+    uint n_k_groups_w = pc.K >> 7u;
+    uint64_t x_scales_ptr = pc.x_i8_ptr + ((uint64_t(pc.M) * uint64_t(pc.K) + uint64_t(255u)) & ~uint64_t(255u));
+
+    uint warp_c_u4 = warp_id * 64u;
+    uint c_col = lane & 15u;
+    uint c_u4_col = c_col >> 2u;
+    uint c_comp = c_col & 3u;
+    uint r_start = lane >> 4u;
+
+    coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc_g_s32[TM][TN];
+    coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc_u_s32[TM][TN];
+    float res_g[TM][TN][8];
+    float res_u[TM][TN][8];
+    [[unroll]] for (uint ti = 0u; ti < TM; ++ti) {
+        [[unroll]] for (uint tj = 0u; tj < TN; ++tj) {
+            acc_g_s32[ti][tj] = coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+            acc_u_s32[ti][tj] = coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+            [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+                res_g[ti][tj][k] = 0.0;
+                res_u[ti][tj][k] = 0.0;
+            }
+        }
+    }
+
+#ifdef SHADER_CLOCK_PROFILE
+    bool is_clk_lane = (warp_id == 0u && lane == 0u && pc.clock_prof_ptr != uint64_t(0));
+    uint64_t clk_gmem_wait = uint64_t(0);
+    uint64_t clk_smem_rw = uint64_t(0);
+    uint64_t clk_dequant_alu = uint64_t(0);
+    uint64_t clk_mma_math = uint64_t(0);
+    uint64_t clk_barrier_epilogue = uint64_t(0);
+#endif
+
+#if DOUBLE_BUFFER
+    if (n_blocks > 0u) {
+#ifdef SHADER_CLOCK_PROFILE
+        uint64_t t_p0 = is_clk_lane ? clockARB() : uint64_t(0);
+#endif
+        uvec4 pre_a[A_ITERS];
+        uvec4 pre_b[B2_ITERS];
+        [[unroll]] for (uint i = 0u; i < A_ITERS; ++i) {
+            uint idx = tid + i * LOCAL_SIZE_X;
+            pre_a[i] = (idx < A_U4_TOTAL) ? fetch_a_i8_u4(m_base, 0u, idx) : uvec4(0u);
+        }
+        [[unroll]] for (uint i = 0u; i < B2_ITERS; ++i) {
+            uint idx2 = tid + i * LOCAL_SIZE_X;
+            uvec4 bv = uvec4(0u);
+            if (idx2 < B2_U4_TOTAL) {
+                bool is_up = (idx2 >= B_U4_TOTAL);
+                uint idx = is_up ? (idx2 - B_U4_TOTAL) : idx2;
+                uint kh = idx & 1u;
+                uint r16 = (idx >> 1u) & 15u;
+                uint tb = idx >> 5u;
+                uint nt_local = tb / BK_BLOCKS;
+                uint bk_off = tb % BK_BLOCKS;
+                uint nt16 = nt16_base + nt_local;
+                uint b = bk_off;
+                if (nt16 < total_n16 && b < n_blocks) {
+                    bv = fetch_gu_i8_u4(nt16, r16, kh, b, is_up, is_g128, is_twin);
+                }
+            }
+            pre_b[i] = bv;
+        }
+#ifdef SHADER_CLOCK_PROFILE
+        uint pre_sink = 0u;
+        [[unroll]] for (uint i = 0u; i < A_ITERS; ++i) {
+            pre_sink ^= sink_u4(pre_a[i]);
+        }
+        [[unroll]] for (uint i = 0u; i < B2_ITERS; ++i) {
+            pre_sink ^= sink_u4(pre_b[i]);
+        }
+        uint64_t t_p1 = t_p0;
+        if (is_clk_lane && (pre_sink & (pc.flags >> 31u)) == 0u) {
+            t_p1 = clockARB();
+            clk_gmem_wait += (t_p1 - t_p0);
+        }
+#endif
+        [[unroll]] for (uint i = 0u; i < A_ITERS; ++i) {
+            uint idx = tid + i * LOCAL_SIZE_X;
+            if (idx < A_U4_TOTAL) {
+                uint tm = idx / BK_U4;
+                uint k16 = idx % BK_U4;
+                smem_A[tm * BK_PAD_U4 + k16] = pre_a[i];
+            }
+        }
+        [[unroll]] for (uint i = 0u; i < B2_ITERS; ++i) {
+            uint idx2 = tid + i * LOCAL_SIZE_X;
+            if (idx2 < B2_U4_TOTAL) {
+                store_gu_b_u4(0u, idx2, pre_b[i]);
+            }
+        }
+#ifdef SHADER_CLOCK_PROFILE
+        uint64_t t_p2 = t_p1;
+        if (is_clk_lane) {
+            t_p2 = clockARB();
+            clk_smem_rw += (t_p2 - t_p1);
+        }
+#endif
+        barrier();
+#ifdef SHADER_CLOCK_PROFILE
+        if (is_clk_lane) {
+            clk_barrier_epilogue += (clockARB() - t_p2);
+        }
+#endif
+    }
+
+    uint stage = 0u;
+    for (uint b_base = 0u; b_base < n_blocks; b_base += BK_BLOCKS) {
+        uint next_b = b_base + BK_BLOCKS;
+        bool has_next = (next_b < n_blocks);
+        uint next_k = next_b << 5u;
+
+#ifdef SHADER_CLOCK_PROFILE
+        uint64_t t_ld0 = is_clk_lane ? clockARB() : uint64_t(0);
+#endif
+        uvec4 next_a[A_ITERS];
+        uvec4 next_b_val[B2_ITERS];
+        if (has_next) {
+            [[unroll]] for (uint i = 0u; i < A_ITERS; ++i) {
+                uint idx = tid + i * LOCAL_SIZE_X;
+                next_a[i] = (idx < A_U4_TOTAL) ? fetch_a_i8_u4(m_base, next_k, idx) : uvec4(0u);
+            }
+            [[unroll]] for (uint i = 0u; i < B2_ITERS; ++i) {
+                uint idx2 = tid + i * LOCAL_SIZE_X;
+                uvec4 bv = uvec4(0u);
+                if (idx2 < B2_U4_TOTAL) {
+                    bool is_up = (idx2 >= B_U4_TOTAL);
+                    uint idx = is_up ? (idx2 - B_U4_TOTAL) : idx2;
+                    uint kh = idx & 1u;
+                    uint r16 = (idx >> 1u) & 15u;
+                    uint tb = idx >> 5u;
+                    uint nt_local = tb / BK_BLOCKS;
+                    uint bk_off = tb % BK_BLOCKS;
+                    uint nt16 = nt16_base + nt_local;
+                    uint b = next_b + bk_off;
+                    if (nt16 < total_n16 && b < n_blocks) {
+                        bv = fetch_gu_i8_u4(nt16, r16, kh, b, is_up, is_g128, is_twin);
+                    }
+                }
+                next_b_val[i] = bv;
+            }
+        }
+#ifdef SHADER_CLOCK_PROFILE
+        uint64_t t_ld1 = is_clk_lane ? clockARB() : uint64_t(0);
+        if (is_clk_lane) {
+            clk_gmem_wait += (t_ld1 - t_ld0);
+        }
+#endif
+
+        if (warp_id < WARPS_TOTAL) {
+            uint a_stage_off = stage * A_STAGE_U4;
+            uint b_stage_off = stage * B_STAGE_U4;
+            [[unroll]] for (uint kk = 0u; kk < TK; ++kk) {
+                uint cur_b = b_base + kk;
+                if (cur_b < n_blocks) {
+                    uint k_u4 = kk * 2u;
+#ifdef SHADER_CLOCK_PROFILE
+                    uint64_t t_sm0 = is_clk_lane ? clockARB() : uint64_t(0);
+#endif
+                    coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> fragA[TM];
+                    coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> fragB_g[TN];
+                    coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> fragB_u[TN];
+                    [[unroll]] for (uint ti = 0u; ti < TM; ++ti) {
+                        uint a_elem = a_stage_off + (warp_m * WM + ti * 16u) * BK_PAD_U4 + k_u4;
+                        coopMatLoad(fragA[ti], smem_A, a_elem, BK_PAD_U4, gl_CooperativeMatrixLayoutRowMajor);
+                    }
+                    [[unroll]] for (uint tj = 0u; tj < TN; ++tj) {
+                        uint b_elem = b_stage_off + (warp_n * WN + tj * 16u) * BK_PAD_U4 + k_u4;
+                        coopMatLoad(fragB_g[tj], smem_Bg, b_elem, BK_PAD_U4, gl_CooperativeMatrixLayoutColumnMajor);
+                        coopMatLoad(fragB_u[tj], smem_Bu, b_elem, BK_PAD_U4, gl_CooperativeMatrixLayoutColumnMajor);
+                    }
+#ifdef SHADER_CLOCK_PROFILE
+                    uint64_t t_mm0 = is_clk_lane ? clockARB() : uint64_t(0);
+                    if (is_clk_lane) {
+                        clk_smem_rw += (t_mm0 - t_sm0);
+                    }
+#endif
+                    [[unroll]] for (uint ti = 0u; ti < TM; ++ti) {
+                        [[unroll]] for (uint tj = 0u; tj < TN; ++tj) {
+                            acc_g_s32[ti][tj] = coopMatMulAdd(fragA[ti], fragB_g[tj], acc_g_s32[ti][tj]);
+                            acc_u_s32[ti][tj] = coopMatMulAdd(fragA[ti], fragB_u[tj], acc_u_s32[ti][tj]);
+                        }
+                    }
+#ifdef SHADER_CLOCK_PROFILE
+                    uint64_t t_mm1 = is_clk_lane ? clockARB() : uint64_t(0);
+                    if (is_clk_lane) {
+                        clk_mma_math += (t_mm1 - t_mm0);
+                    }
+#endif
+                    bool do_flush = use_f32_acc && (act_g32 || ((cur_b & 3u) == 3u) || (cur_b + 1u >= n_blocks));
+                    if (do_flush) {
+#ifdef SHADER_CLOCK_PROFILE
+                        uint64_t t_fl0 = is_clk_lane ? clockARB() : uint64_t(0);
+#endif
+                        uint act_g = act_g32 ? cur_b : (act_g128 ? (cur_b >> 2u) : 0u);
+                        uint w_kg = cur_b >> 2u;
+                        [[unroll]] for (uint ti = 0u; ti < TM; ++ti) {
+                            uint m_row0 = m_base + warp_m * WM + ti * 16u;
+                            float sx[8];
+                            if (!act_per_row) {
+                                [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+                                    uint gm = m_row0 + r_start + k * 2u;
+                                    sx[k] = (gm < pc.M)
+                                        ? F32RoBuf(x_scales_ptr + (uint64_t(gm) * uint64_t(n_act_groups) + uint64_t(act_g)) * uint64_t(4u)).data[0]
+                                        : 0.0;
+                                }
+                            } else {
+                                [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+                                    sx[k] = 1.0;
+                                }
+                            }
+                            [[unroll]] for (uint tj = 0u; tj < TN; ++tj) {
+                                uint n_col = n_base + warp_n * WN + tj * 16u + c_col;
+                                float sw_g = 1.0;
+                                float sw_u = 1.0;
+                                if (is_g128_any && n_col < pc.N) {
+                                    uint64_t tile_idx = uint64_t(n_col >> 4u) * uint64_t(n_k_groups_w) + uint64_t(w_kg);
+                                    uint64_t st_g = is_twin
+                                        ? (pc.wg_ptr + tile_idx * uint64_t(4160u))
+                                        : (pc.wg_ptr + tile_idx * uint64_t(2080u));
+                                    uint64_t st_u = is_twin
+                                        ? (st_g + uint64_t(2080u))
+                                        : (pc.wu_ptr + tile_idx * uint64_t(2080u));
+                                    sw_g = unpackHalf2x16(uint(U16RoBuf(st_g).data[n_col & 15u])).x;
+                                    sw_u = unpackHalf2x16(uint(U16RoBuf(st_u).data[n_col & 15u])).x;
+                                }
+                                coopMatStore(acc_g_s32[ti][tj], smem_C, warp_c_u4, 4u, gl_CooperativeMatrixLayoutRowMajor);
+                                subgroupBarrier();
+                                [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+                                    uint r = r_start + k * 2u;
+                                    int s32_v = int(smem_C[warp_c_u4 + r * 4u + c_u4_col][c_comp]);
+                                    res_g[ti][tj][k] += float(s32_v) * sx[k] * sw_g;
+                                }
+                                subgroupBarrier();
+                                acc_g_s32[ti][tj] = coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+
+                                coopMatStore(acc_u_s32[ti][tj], smem_C, warp_c_u4, 4u, gl_CooperativeMatrixLayoutRowMajor);
+                                subgroupBarrier();
+                                [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+                                    uint r = r_start + k * 2u;
+                                    int s32_v = int(smem_C[warp_c_u4 + r * 4u + c_u4_col][c_comp]);
+                                    res_u[ti][tj][k] += float(s32_v) * sx[k] * sw_u;
+                                }
+                                subgroupBarrier();
+                                acc_u_s32[ti][tj] = coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+                            }
+                        }
+#ifdef SHADER_CLOCK_PROFILE
+                        if (is_clk_lane) {
+                            clk_dequant_alu += (clockARB() - t_fl0);
+                        }
+#endif
+                    }
+                }
+            }
+        }
+
+        if (has_next) {
+#ifdef SHADER_CLOCK_PROFILE
+            uint64_t t_st0 = is_clk_lane ? clockARB() : uint64_t(0);
+            uint st_sink = 0u;
+            [[unroll]] for (uint i = 0u; i < A_ITERS; ++i) {
+                st_sink ^= sink_u4(next_a[i]);
+            }
+            [[unroll]] for (uint i = 0u; i < B2_ITERS; ++i) {
+                st_sink ^= sink_u4(next_b_val[i]);
+            }
+            if (is_clk_lane && (st_sink & (pc.flags >> 31u)) == 0u) {
+                t_st0 = clockARB();
+            }
+#endif
+            uint next_stage = stage ^ 1u;
+            uint a_next_off = next_stage * A_STAGE_U4;
+            uint b_next_off = next_stage * B_STAGE_U4;
+            [[unroll]] for (uint i = 0u; i < A_ITERS; ++i) {
+                uint idx = tid + i * LOCAL_SIZE_X;
+                if (idx < A_U4_TOTAL) {
+                    uint tm = idx / BK_U4;
+                    uint k16 = idx % BK_U4;
+                    smem_A[a_next_off + tm * BK_PAD_U4 + k16] = next_a[i];
+                }
+            }
+            [[unroll]] for (uint i = 0u; i < B2_ITERS; ++i) {
+                uint idx2 = tid + i * LOCAL_SIZE_X;
+                if (idx2 < B2_U4_TOTAL) {
+                    store_gu_b_u4(b_next_off, idx2, next_b_val[i]);
+                }
+            }
+#ifdef SHADER_CLOCK_PROFILE
+            if (is_clk_lane) {
+                clk_smem_rw += (clockARB() - t_st0);
+            }
+#endif
+        }
+#ifdef SHADER_CLOCK_PROFILE
+        uint64_t t_b0 = is_clk_lane ? clockARB() : uint64_t(0);
+#endif
+        barrier();
+#ifdef SHADER_CLOCK_PROFILE
+        if (is_clk_lane) {
+            clk_barrier_epilogue += (clockARB() - t_b0);
+        }
+#endif
+        stage ^= 1u;
+    }
+#else
+    for (uint b_base = 0u; b_base < n_blocks; b_base += BK_BLOCKS) {
+        uint k_base = b_base << 5u;
+#ifdef SHADER_CLOCK_PROFILE
+        uint64_t t_ld0 = is_clk_lane ? clockARB() : uint64_t(0);
+        uvec4 ld_a[A_ITERS];
+        uvec4 ld_b[B2_ITERS];
+        [[unroll]] for (uint i = 0u; i < A_ITERS; ++i) {
+            uint idx = tid + i * LOCAL_SIZE_X;
+            ld_a[i] = (idx < A_U4_TOTAL) ? fetch_a_i8_u4(m_base, k_base, idx) : uvec4(0u);
+        }
+        [[unroll]] for (uint i = 0u; i < B2_ITERS; ++i) {
+            uint idx2 = tid + i * LOCAL_SIZE_X;
+            uvec4 bv = uvec4(0u);
+            if (idx2 < B2_U4_TOTAL) {
+                bool is_up = (idx2 >= B_U4_TOTAL);
+                uint idx = is_up ? (idx2 - B_U4_TOTAL) : idx2;
+                uint kh = idx & 1u;
+                uint r16 = (idx >> 1u) & 15u;
+                uint tb = idx >> 5u;
+                uint nt_local = tb / BK_BLOCKS;
+                uint bk_off = tb % BK_BLOCKS;
+                uint nt16 = nt16_base + nt_local;
+                uint b = b_base + bk_off;
+                if (nt16 < total_n16 && b < n_blocks) {
+                    bv = fetch_gu_i8_u4(nt16, r16, kh, b, is_up, is_g128, is_twin);
+                }
+            }
+            ld_b[i] = bv;
+        }
+        uint ld_sink = 0u;
+        [[unroll]] for (uint i = 0u; i < A_ITERS; ++i) {
+            ld_sink ^= sink_u4(ld_a[i]);
+        }
+        [[unroll]] for (uint i = 0u; i < B2_ITERS; ++i) {
+            ld_sink ^= sink_u4(ld_b[i]);
+        }
+        uint64_t t_ld1 = t_ld0;
+        if (is_clk_lane && (ld_sink & (pc.flags >> 31u)) == 0u) {
+            t_ld1 = clockARB();
+            clk_gmem_wait += (t_ld1 - t_ld0);
+        }
+        [[unroll]] for (uint i = 0u; i < A_ITERS; ++i) {
+            uint idx = tid + i * LOCAL_SIZE_X;
+            if (idx < A_U4_TOTAL) {
+                uint tm = idx / BK_U4;
+                uint k16 = idx % BK_U4;
+                smem_A[tm * BK_PAD_U4 + k16] = ld_a[i];
+            }
+        }
+        [[unroll]] for (uint i = 0u; i < B2_ITERS; ++i) {
+            uint idx2 = tid + i * LOCAL_SIZE_X;
+            if (idx2 < B2_U4_TOTAL) {
+                store_gu_b_u4(0u, idx2, ld_b[i]);
+            }
+        }
+        uint64_t t_ld2 = t_ld1;
+        if (is_clk_lane) {
+            t_ld2 = clockARB();
+            clk_smem_rw += (t_ld2 - t_ld1);
+        }
+#else
+        [[unroll]] for (uint i = 0u; i < A_ITERS; ++i) {
+            uint idx = tid + i * LOCAL_SIZE_X;
+            if (idx < A_U4_TOTAL) {
+                uint tm = idx / BK_U4;
+                uint k16 = idx % BK_U4;
+                smem_A[tm * BK_PAD_U4 + k16] = fetch_a_i8_u4(m_base, k_base, idx);
+            }
+        }
+        [[unroll]] for (uint i = 0u; i < B2_ITERS; ++i) {
+            uint idx2 = tid + i * LOCAL_SIZE_X;
+            if (idx2 < B2_U4_TOTAL) {
+                uvec4 bv = uvec4(0u);
+                bool is_up = (idx2 >= B_U4_TOTAL);
+                uint idx = is_up ? (idx2 - B_U4_TOTAL) : idx2;
+                uint kh = idx & 1u;
+                uint r16 = (idx >> 1u) & 15u;
+                uint tb = idx >> 5u;
+                uint nt_local = tb / BK_BLOCKS;
+                uint bk_off = tb % BK_BLOCKS;
+                uint nt16 = nt16_base + nt_local;
+                uint b = b_base + bk_off;
+                if (nt16 < total_n16 && b < n_blocks) {
+                    bv = fetch_gu_i8_u4(nt16, r16, kh, b, is_up, is_g128, is_twin);
+                }
+                store_gu_b_u4(0u, idx2, bv);
+            }
+        }
+#endif
+        barrier();
+#ifdef SHADER_CLOCK_PROFILE
+        if (is_clk_lane) {
+            clk_barrier_epilogue += (clockARB() - t_ld2);
+        }
+#endif
+
+        if (warp_id < WARPS_TOTAL) {
+            [[unroll]] for (uint kk = 0u; kk < TK; ++kk) {
+                uint cur_b = b_base + kk;
+                if (cur_b < n_blocks) {
+                    uint k_u4 = kk * 2u;
+#ifdef SHADER_CLOCK_PROFILE
+                    uint64_t t_sm0 = is_clk_lane ? clockARB() : uint64_t(0);
+#endif
+                    coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> fragA[TM];
+                    coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> fragB_g[TN];
+                    coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> fragB_u[TN];
+                    [[unroll]] for (uint ti = 0u; ti < TM; ++ti) {
+                        uint a_elem = (warp_m * WM + ti * 16u) * BK_PAD_U4 + k_u4;
+                        coopMatLoad(fragA[ti], smem_A, a_elem, BK_PAD_U4, gl_CooperativeMatrixLayoutRowMajor);
+                    }
+                    [[unroll]] for (uint tj = 0u; tj < TN; ++tj) {
+                        uint b_elem = (warp_n * WN + tj * 16u) * BK_PAD_U4 + k_u4;
+                        coopMatLoad(fragB_g[tj], smem_Bg, b_elem, BK_PAD_U4, gl_CooperativeMatrixLayoutColumnMajor);
+                        coopMatLoad(fragB_u[tj], smem_Bu, b_elem, BK_PAD_U4, gl_CooperativeMatrixLayoutColumnMajor);
+                    }
+#ifdef SHADER_CLOCK_PROFILE
+                    uint64_t t_mm0 = is_clk_lane ? clockARB() : uint64_t(0);
+                    if (is_clk_lane) {
+                        clk_smem_rw += (t_mm0 - t_sm0);
+                    }
+#endif
+                    [[unroll]] for (uint ti = 0u; ti < TM; ++ti) {
+                        [[unroll]] for (uint tj = 0u; tj < TN; ++tj) {
+                            acc_g_s32[ti][tj] = coopMatMulAdd(fragA[ti], fragB_g[tj], acc_g_s32[ti][tj]);
+                            acc_u_s32[ti][tj] = coopMatMulAdd(fragA[ti], fragB_u[tj], acc_u_s32[ti][tj]);
+                        }
+                    }
+#ifdef SHADER_CLOCK_PROFILE
+                    uint64_t t_mm1 = is_clk_lane ? clockARB() : uint64_t(0);
+                    if (is_clk_lane) {
+                        clk_mma_math += (t_mm1 - t_mm0);
+                    }
+#endif
+                    bool do_flush = use_f32_acc && (act_g32 || ((cur_b & 3u) == 3u) || (cur_b + 1u >= n_blocks));
+                    if (do_flush) {
+#ifdef SHADER_CLOCK_PROFILE
+                        uint64_t t_fl0 = is_clk_lane ? clockARB() : uint64_t(0);
+#endif
+                        uint act_g = act_g32 ? cur_b : (act_g128 ? (cur_b >> 2u) : 0u);
+                        uint w_kg = cur_b >> 2u;
+                        float sw_g_arr[TN];
+                        float sw_u_arr[TN];
+                        [[unroll]] for (uint tj = 0u; tj < TN; ++tj) {
+                            uint n_col = n_base + warp_n * WN + tj * 16u + c_col;
+                            float sw_g = 1.0;
+                            float sw_u = 1.0;
+                            if (is_g128_any && n_col < pc.N) {
+                                uint64_t tile_idx = uint64_t(n_col >> 4u) * uint64_t(n_k_groups_w) + uint64_t(w_kg);
+                                uint64_t st_g = is_twin
+                                    ? (pc.wg_ptr + tile_idx * uint64_t(4160u))
+                                    : (pc.wg_ptr + tile_idx * uint64_t(2080u));
+                                uint64_t st_u = is_twin
+                                    ? (st_g + uint64_t(2080u))
+                                    : (pc.wu_ptr + tile_idx * uint64_t(2080u));
+                                sw_g = unpackHalf2x16(uint(U16RoBuf(st_g).data[n_col & 15u])).x;
+                                sw_u = unpackHalf2x16(uint(U16RoBuf(st_u).data[n_col & 15u])).x;
+                            }
+                            sw_g_arr[tj] = sw_g;
+                            sw_u_arr[tj] = sw_u;
+                        }
+                        [[unroll]] for (uint ti = 0u; ti < TM; ++ti) {
+                            uint m_row0 = m_base + warp_m * WM + ti * 16u;
+                            float sx[8];
+                            if (!act_per_row) {
+                                [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+                                    uint gm = m_row0 + r_start + k * 2u;
+                                    sx[k] = (gm < pc.M)
+                                        ? F32RoBuf(x_scales_ptr + (uint64_t(gm) * uint64_t(n_act_groups) + uint64_t(act_g)) * uint64_t(4u)).data[0]
+                                        : 0.0;
+                                }
+                            } else {
+                                [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+                                    sx[k] = 1.0;
+                                }
+                            }
+                            [[unroll]] for (uint tj = 0u; tj < TN; ++tj) {
+                                float sw_g = sw_g_arr[tj];
+                                float sw_u = sw_u_arr[tj];
+                                coopMatStore(acc_g_s32[ti][tj], smem_C, warp_c_u4, 4u, gl_CooperativeMatrixLayoutRowMajor);
+                                subgroupBarrier();
+                                [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+                                    uint r = r_start + k * 2u;
+                                    int s32_v = int(smem_C[warp_c_u4 + r * 4u + c_u4_col][c_comp]);
+                                    res_g[ti][tj][k] += float(s32_v) * sx[k] * sw_g;
+                                }
+                                subgroupBarrier();
+                                acc_g_s32[ti][tj] = coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+
+                                coopMatStore(acc_u_s32[ti][tj], smem_C, warp_c_u4, 4u, gl_CooperativeMatrixLayoutRowMajor);
+                                subgroupBarrier();
+                                [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+                                    uint r = r_start + k * 2u;
+                                    int s32_v = int(smem_C[warp_c_u4 + r * 4u + c_u4_col][c_comp]);
+                                    res_u[ti][tj][k] += float(s32_v) * sx[k] * sw_u;
+                                }
+                                subgroupBarrier();
+                                acc_u_s32[ti][tj] = coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+                            }
+                        }
+#ifdef SHADER_CLOCK_PROFILE
+                        if (is_clk_lane) {
+                            clk_dequant_alu += (clockARB() - t_fl0);
+                        }
+#endif
+                    }
+                }
+            }
+        }
+#ifdef SHADER_CLOCK_PROFILE
+        uint64_t t_be0 = is_clk_lane ? clockARB() : uint64_t(0);
+#endif
+        barrier();
+#ifdef SHADER_CLOCK_PROFILE
+        if (is_clk_lane) {
+            clk_barrier_epilogue += (clockARB() - t_be0);
+        }
+#endif
+    }
+#endif
+
+    if (warp_id >= WARPS_TOTAL) {
+        return;
+    }
+
+#ifdef SHADER_CLOCK_PROFILE
+    uint64_t t_ep0 = is_clk_lane ? clockARB() : uint64_t(0);
+#endif
+    F32RoBuf x_row_scales = F32RoBuf(x_scales_ptr);
+
+    [[unroll]] for (uint ti = 0u; ti < TM; ++ti) {
+        [[unroll]] for (uint tj = 0u; tj < TN; ++tj) {
+            uint n_col = n_base + warp_n * WN + tj * 16u + c_col;
+            bool n_ok = (n_col < pc.N);
+            float sw_g = 1.0;
+            float sw_u = 1.0;
+            if (!is_g128_any && n_ok) {
+                uint64_t tile_g = pc.wg_ptr + uint64_t(n_col >> 4u) * (uint64_t(64u) + uint64_t(pc.K) * uint64_t(16u));
+                uint64_t tile_u = pc.wu_ptr + uint64_t(n_col >> 4u) * (uint64_t(64u) + uint64_t(pc.K) * uint64_t(16u));
+                sw_g = F32RoBuf(tile_g).data[n_col & 15u];
+                sw_u = F32RoBuf(tile_u).data[n_col & 15u];
+            }
+            if (!use_f32_acc) {
+                coopMatStore(acc_g_s32[ti][tj], smem_C, warp_c_u4, 4u, gl_CooperativeMatrixLayoutRowMajor);
+                subgroupBarrier();
+                [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+                    uint r = r_start + k * 2u;
+                    uint gm = m_base + warp_m * WM + ti * 16u + r;
+                    int sg = int(smem_C[warp_c_u4 + r * 4u + c_u4_col][c_comp]);
+                    res_g[ti][tj][k] = (gm < pc.M && n_ok) ? (float(sg) * sw_g * x_row_scales.data[gm]) : 0.0;
+                }
+                subgroupBarrier();
+
+                coopMatStore(acc_u_s32[ti][tj], smem_C, warp_c_u4, 4u, gl_CooperativeMatrixLayoutRowMajor);
+                subgroupBarrier();
+                [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+                    uint r = r_start + k * 2u;
+                    uint gm = m_base + warp_m * WM + ti * 16u + r;
+                    int su = int(smem_C[warp_c_u4 + r * 4u + c_u4_col][c_comp]);
+                    res_u[ti][tj][k] = (gm < pc.M && n_ok) ? (float(su) * sw_u * x_row_scales.data[gm]) : 0.0;
+                }
+                subgroupBarrier();
+            } else if (!is_g128_any || act_per_row) {
+                [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+                    uint r = r_start + k * 2u;
+                    uint gm = m_base + warp_m * WM + ti * 16u + r;
+                    float xr = (act_per_row && gm < pc.M) ? x_row_scales.data[gm] : 1.0;
+                    float wg_s = (!is_g128_any) ? sw_g : 1.0;
+                    float wu_s = (!is_g128_any) ? sw_u : 1.0;
+                    res_g[ti][tj][k] *= wg_s * xr;
+                    res_u[ti][tj][k] *= wu_s * xr;
+                }
+            }
+
+            [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+                uint r = r_start + k * 2u;
+                uint gm = m_base + warp_m * WM + ti * 16u + r;
+                bool in_bounds = (gm < pc.M && n_ok);
+                float act = in_bounds ? eval_act_fast(res_g[ti][tj][k], res_u[ti][tj][k], use_tanh_gelu) : 0.0;
+                res_g[ti][tj][k] = act;
+                if (write_f32 && !apply_fwht_128 && in_bounds) {
+                    F32WoBuf(pc.out_f32_ptr + uint64_t(gm) * uint64_t(pc.N) * uint64_t(4u)).data[n_col] = act;
+                }
+            }
+        }
+    }
+
+    if (apply_fwht_128 && (write_i8 || write_f32)) {
+        bool out_req_g32 = (pc.flags & 2048u) != 0u;
+        uint out_group_size = out_req_g32 ? 32u : 128u;
+        uint n_out_groups = (pc.N + out_group_size - 1u) / out_group_size;
+        uint64_t out_scales_ptr = pc.out_q8_ptr + ((uint64_t(pc.M) * uint64_t(pc.N) + uint64_t(255u)) & ~uint64_t(255u));
+        [[unroll]] for (uint wm_pass = 0u; wm_pass < WARPS_M; ++wm_pass) {
+            [[unroll]] for (uint ti = 0u; ti < TM; ++ti) {
+                barrier();
+                if (warp_m == wm_pass) {
+                    [[unroll]] for (uint tj = 0u; tj < TN; ++tj) {
+                        uint col_local = warp_n * WN + tj * 16u + c_col;
+                        uint base_q = lane & ~3u;
+                        [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+                            uint r = r_start + k * 2u;
+                            uint vu = floatBitsToUint(res_g[ti][tj][k]);
+                            uvec4 p4 = uvec4(
+                                subgroupShuffle(vu, base_q + 0u),
+                                subgroupShuffle(vu, base_q + 1u),
+                                subgroupShuffle(vu, base_q + 2u),
+                                subgroupShuffle(vu, base_q + 3u)
+                            );
+                            if ((c_col & 3u) == 0u) {
+                                smem_C[r * 32u + (col_local >> 2u)] = p4;
+                            }
+                        }
+                    }
+                }
+                barrier();
+                for (uint row_local = warp_id; row_local < 16u; row_local += WARPS_TOTAL) {
+                    uint gm = m_base + wm_pass * WM + ti * 16u + row_local;
+                    vec4 nv = uintBitsToFloat(smem_C[row_local * 32u + lane]);
+                    nv = subgroup_fwht_128(nv);
+                    if (gm < pc.M) {
+                        if (write_f32) {
+                            Vec4WoBuf(pc.out_f32_ptr + uint64_t(gm) * uint64_t(pc.N) * uint64_t(4u)).data[(n_base >> 2u) + lane] = nv;
+                        }
+                        if (write_i8) {
+                            float lmax = max(max(abs(nv.x), abs(nv.y)), max(abs(nv.z), abs(nv.w)));
+                            float amax;
+                            if (out_req_g32) {
+                                float a = max(lmax, subgroupShuffleXor(lmax, 1u));
+                                a = max(a, subgroupShuffleXor(a, 2u));
+                                amax = max(a, subgroupShuffleXor(a, 4u));
+                            } else {
+                                amax = subgroupMax(lmax);
+                            }
+                            float d = amax / 127.0;
+                            float id = (amax > 0.0) ? (127.0 / amax) : 0.0;
+                            if (out_req_g32) {
+                                uint g_idx = (n_base >> 5u) + (lane >> 3u);
+                                if ((lane & 7u) == 0u && g_idx < n_out_groups) {
+                                    F32WoBuf(out_scales_ptr + (uint64_t(gm) * uint64_t(n_out_groups) + uint64_t(g_idx)) * uint64_t(4u)).data[0] = d;
+                                }
+                            } else {
+                                uint g_idx = n_base >> 7u;
+                                if (lane == 0u && g_idx < n_out_groups) {
+                                    F32WoBuf(out_scales_ptr + (uint64_t(gm) * uint64_t(n_out_groups) + uint64_t(g_idx)) * uint64_t(4u)).data[0] = d;
+                                }
+                            }
+                            int q0 = clamp(int(round_away_zero(nv.x * id)), -127, 127);
+                            int q1 = clamp(int(round_away_zero(nv.y * id)), -127, 127);
+                            int q2 = clamp(int(round_away_zero(nv.z * id)), -127, 127);
+                            int q3 = clamp(int(round_away_zero(nv.w * id)), -127, 127);
+                            uint p = uint(q0 & 0xFF) | (uint(q1 & 0xFF) << 8u) | (uint(q2 & 0xFF) << 16u) | (uint(q3 & 0xFF) << 24u);
+                            U32WoBuf(pc.out_q8_ptr + uint64_t(gm) * uint64_t(pc.N) + uint64_t(n_base)).data[lane] = p;
+                        }
+                    }
+                }
+            }
+        }
+    } else if (write_i8) {
+        bool out_req_g32 = (pc.flags & 2048u) != 0u;
+        bool out_g128 = !out_req_g32 && (BN == 128u) && ((pc.N & 127u) == 0u);
+        bool out_g64 = !out_req_g32 && !out_g128 && (BN == 64u) && ((pc.N & 63u) == 0u);
+        uint out_group_size = out_g128 ? 128u : (out_g64 ? 64u : 32u);
+        uint n_out_groups = (pc.N + out_group_size - 1u) / out_group_size;
+        uint64_t out_scales_ptr = pc.out_q8_ptr + ((uint64_t(pc.M) * uint64_t(pc.N) + uint64_t(255u)) & ~uint64_t(255u));
+        uint base_l = r_start * 16u;
+        bool needs_smem_max = out_g128 || out_g64 || (TN == 1u);
+
+        if (needs_smem_max) {
+            if (!use_f32_acc) {
+                barrier();
+            }
+            [[unroll]] for (uint ti = 0u; ti < TM; ++ti) {
+                [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+                    float local_max = 0.0;
+                    [[unroll]] for (uint tj = 0u; tj < TN; ++tj) {
+                        uint n_col = n_base + warp_n * WN + tj * 16u + c_col;
+                        if (n_col < pc.N) {
+                            local_max = max(local_max, abs(res_g[ti][tj][k]));
+                        }
+                    }
+                    local_max = max(local_max, subgroupShuffleXor(local_max, 8u));
+                    local_max = max(local_max, subgroupShuffleXor(local_max, 4u));
+                    local_max = max(local_max, subgroupShuffleXor(local_max, 2u));
+                    local_max = max(local_max, subgroupShuffleXor(local_max, 1u));
+                    if (c_col == 0u) {
+                        uint r = r_start + k * 2u;
+                        uint row_local = warp_m * WM + ti * 16u + r;
+                        smem_C[row_local][warp_n] = floatBitsToUint(local_max);
+                    }
+                }
+            }
+            barrier();
+
+            [[unroll]] for (uint ti = 0u; ti < TM; ++ti) {
+                [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+                    uint r = r_start + k * 2u;
+                    uint row_local = warp_m * WM + ti * 16u + r;
+                    uint gm = m_base + row_local;
+                    bool gm_ok = (gm < pc.M);
+
+                    float amax = 0.0;
+                    if (out_g128 || out_g64) {
+                        [[unroll]] for (uint wn = 0u; wn < WARPS_N; ++wn) {
+                            amax = max(amax, uintBitsToFloat(smem_C[row_local][wn]));
+                        }
+                    } else {
+                        uint wp = warp_n & ~1u;
+                        amax = max(uintBitsToFloat(smem_C[row_local][wp]), uintBitsToFloat(smem_C[row_local][wp + 1u]));
+                    }
+                    float d = amax / 127.0;
+                    float id = (amax > 0.0) ? (127.0 / amax) : 0.0;
+
+                    if (out_g128 || out_g64) {
+                        uint g_idx = out_g128 ? (n_base >> 7u) : (n_base >> 6u);
+                        if (gm_ok && warp_n == 0u && c_col == 0u && g_idx < n_out_groups) {
+                            F32WoBuf(out_scales_ptr + (uint64_t(gm) * uint64_t(n_out_groups) + uint64_t(g_idx)) * uint64_t(4u)).data[0] = d;
+                        }
+                    } else {
+                        uint wp = warp_n & ~1u;
+                        uint g_idx = (n_base + wp * WN) >> 5u;
+                        if (gm_ok && (warp_n & 1u) == 0u && c_col == 0u && g_idx < n_out_groups) {
+                            F32WoBuf(out_scales_ptr + (uint64_t(gm) * uint64_t(n_out_groups) + uint64_t(g_idx)) * uint64_t(4u)).data[0] = d;
+                        }
+                    }
+
+                    [[unroll]] for (uint tj = 0u; tj < TN; ++tj) {
+                        uint n_tile_col0 = n_base + warp_n * WN + tj * 16u;
+                        int q = clamp(int(round_away_zero(res_g[ti][tj][k] * id)), -127, 127);
+                        uint qb = uint(q & 0xFF);
+                        uint p4 = qb
+                            | (subgroupShuffleXor(qb, 1u) << 8u)
+                            | (subgroupShuffleXor(qb, 2u) << 16u)
+                            | (subgroupShuffleXor(qb, 3u) << 24u);
+                        uvec4 u4 = uvec4(
+                            subgroupShuffle(p4, base_l + 0u),
+                            subgroupShuffle(p4, base_l + 4u),
+                            subgroupShuffle(p4, base_l + 8u),
+                            subgroupShuffle(p4, base_l + 12u)
+                        );
+                        if (gm_ok && c_col == 0u && n_tile_col0 < pc.N) {
+                            uint64_t out_addr = pc.out_q8_ptr + uint64_t(gm) * uint64_t(pc.N) + uint64_t(n_tile_col0);
+                            Uvec4WoBuf(out_addr).data[0] = u4;
+                        }
+                    }
+                }
+            }
+        } else {
+            // Fast path when out_g32 && TN == 2u: each warp already owns 32 columns, 0 SMEM barriers needed.
+            [[unroll]] for (uint ti = 0u; ti < TM; ++ti) {
+                [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+                    uint r = r_start + k * 2u;
+                    uint gm = m_base + warp_m * WM + ti * 16u + r;
+                    bool gm_ok = (gm < pc.M);
+
+                    float amax = 0.0;
+                    [[unroll]] for (uint tj = 0u; tj < TN; ++tj) {
+                        uint n_col = n_base + warp_n * WN + tj * 16u + c_col;
+                        if (n_col < pc.N) {
+                            amax = max(amax, abs(res_g[ti][tj][k]));
+                        }
+                    }
+                    amax = max(amax, subgroupShuffleXor(amax, 8u));
+                    amax = max(amax, subgroupShuffleXor(amax, 4u));
+                    amax = max(amax, subgroupShuffleXor(amax, 2u));
+                    amax = max(amax, subgroupShuffleXor(amax, 1u));
+                    float d = amax / 127.0;
+                    float id = (amax > 0.0) ? (127.0 / amax) : 0.0;
+
+                    uint g_idx = (n_base + warp_n * WN) >> 5u;
+                    if (gm_ok && c_col == 0u && g_idx < n_out_groups) {
+                        F32WoBuf(out_scales_ptr + (uint64_t(gm) * uint64_t(n_out_groups) + uint64_t(g_idx)) * uint64_t(4u)).data[0] = d;
+                    }
+
+                    [[unroll]] for (uint tj = 0u; tj < TN; ++tj) {
+                        uint n_tile_col0 = n_base + warp_n * WN + tj * 16u;
+                        int q = clamp(int(round_away_zero(res_g[ti][tj][k] * id)), -127, 127);
+                        uint qb = uint(q & 0xFF);
+                        uint p4 = qb
+                            | (subgroupShuffleXor(qb, 1u) << 8u)
+                            | (subgroupShuffleXor(qb, 2u) << 16u)
+                            | (subgroupShuffleXor(qb, 3u) << 24u);
+                        uvec4 u4 = uvec4(
+                            subgroupShuffle(p4, base_l + 0u),
+                            subgroupShuffle(p4, base_l + 4u),
+                            subgroupShuffle(p4, base_l + 8u),
+                            subgroupShuffle(p4, base_l + 12u)
+                        );
+                        if (gm_ok && c_col == 0u && n_tile_col0 < pc.N) {
+                            uint64_t out_addr = pc.out_q8_ptr + uint64_t(gm) * uint64_t(pc.N) + uint64_t(n_tile_col0);
+                            Uvec4WoBuf(out_addr).data[0] = u4;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+#ifdef SHADER_CLOCK_PROFILE
+    if (is_clk_lane) {
+        clk_barrier_epilogue += (clockARB() - t_ep0);
+        U64Buf clk_buf = U64Buf(pc.clock_prof_ptr);
+        atomicAdd(clk_buf.data[0], clk_gmem_wait);
+        atomicAdd(clk_buf.data[1], clk_smem_rw);
+        atomicAdd(clk_buf.data[2], clk_dequant_alu);
+        atomicAdd(clk_buf.data[3], clk_mma_math);
+        atomicAdd(clk_buf.data[4], clk_barrier_epilogue);
+    }
+#endif
+}

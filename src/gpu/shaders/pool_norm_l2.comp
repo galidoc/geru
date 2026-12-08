@@ -1,0 +1,208 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Final Pooling (0=LastToken, 1=Cls, 2=Mean, 3=None->LastToken semantics) + Output RMSNorm
+// + MRL truncation + L2 Normalize.
+// Mirrors CPU `engine.rs` exact order: pool hidden states first, then apply output_norm, then MRL+L2.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32RoBuf {
+    float data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer F32WoBuf {
+    float data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Vec4RoBuf {
+    vec4 data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer Vec4WoBuf {
+    vec4 data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Uvec2RoBuf {
+    uvec2 data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t x_ptr;
+    uint64_t gamma_ptr;
+    uint64_t out_ptr;
+    uint64_t pool_indices_ptr;
+    uint num_items;
+    uint seq_len;
+    uint d_model;
+    uint d_mrl;
+    uint pooling_type; // 0=LastToken, 1=Cls, 2=Mean, 3=None
+    float eps;
+    uint flags; // bit0: apply output_norm, bit1: apply L2 normalize
+} pc;
+
+shared float smem_warp[64];
+shared float smem_scalar;
+
+float wg_sum(float v, uint tid) {
+    float sub = subgroupAdd(v);
+    if (subgroupElect() && gl_SubgroupID < 64u) {
+        smem_warp[gl_SubgroupID] = sub;
+    }
+    barrier();
+    if (tid == 0u) {
+        float acc = 0.0;
+        uint n_sub = min(gl_NumSubgroups, 64u);
+        for (uint s = 0u; s < n_sub; ++s) {
+            acc += smem_warp[s];
+        }
+        smem_scalar = acc;
+    }
+    barrier();
+    return smem_scalar;
+}
+
+void main() {
+    uint item = gl_WorkGroupID.x;
+    if (item >= pc.num_items) {
+        return;
+    }
+
+    uint tid = gl_LocalInvocationID.x;
+    uint d_model = pc.d_model;
+    uint d_mrl = min(pc.d_mrl, d_model);
+    bool do_norm = (pc.flags & 1u) != 0u && pc.gamma_ptr != uint64_t(0);
+    bool do_l2 = (pc.flags & 2u) != 0u;
+
+    uint start_tok = 0u;
+    uint end_tok = pc.seq_len;
+    bool has_pool_idx = (pc.pool_indices_ptr != uint64_t(0));
+    uint64_t pi_addr = has_pool_idx ? (pc.pool_indices_ptr + uint64_t(item) * uint64_t(8)) : pc.x_ptr;
+    uvec2 sp = Uvec2RoBuf(pi_addr).data[0];
+    if (has_pool_idx) {
+        start_tok = sp.x;
+        end_tok = sp.y;
+    }
+
+    F32RoBuf gamma = F32RoBuf(do_norm ? pc.gamma_ptr : pc.x_ptr);
+    F32WoBuf out_buf = F32WoBuf(pc.out_ptr + uint64_t(item) * uint64_t(d_mrl) * uint64_t(4));
+    bool is_vec4 = (d_model & 3u) == 0u && (d_mrl & 3u) == 0u;
+
+    if (end_tok <= start_tok) {
+        for (uint d = tid; d < d_mrl; d += 256u) {
+            out_buf.data[d] = 0.0;
+        }
+        return;
+    }
+
+    if (pc.pooling_type != 2u || end_tok <= start_tok + 1u) {
+        uint tok = (pc.pooling_type == 1u) ? start_tok : (end_tok - 1u);
+        uint64_t tok_addr = pc.x_ptr + uint64_t(tok) * uint64_t(d_model) * uint64_t(4);
+        F32RoBuf x_tok = F32RoBuf(tok_addr);
+
+        if (is_vec4) {
+            uint dm4 = d_model >> 2u;
+            uint mrl4 = d_mrl >> 2u;
+            Vec4RoBuf x_v4 = Vec4RoBuf(tok_addr);
+            Vec4RoBuf g_v4 = Vec4RoBuf(do_norm ? pc.gamma_ptr : pc.x_ptr);
+            Vec4WoBuf o_v4 = Vec4WoBuf(pc.out_ptr + uint64_t(item) * uint64_t(d_mrl) * uint64_t(4));
+            float inv_rms = 1.0;
+            if (do_norm) {
+                float sq = 0.0;
+                for (uint d = tid; d < dm4; d += 256u) {
+                    vec4 v = x_v4.data[d];
+                    sq += dot(v, v);
+                }
+                inv_rms = inversesqrt(wg_sum(sq, tid) / float(d_model) + pc.eps);
+            }
+            float mrl_sq = 0.0;
+            if (do_l2) {
+                for (uint d = tid; d < mrl4; d += 256u) {
+                    vec4 v = x_v4.data[d];
+                    if (do_norm) {
+                        v = v * inv_rms * g_v4.data[d];
+                    }
+                    mrl_sq += dot(v, v);
+                }
+            }
+            float inv_l2 = do_l2 ? inversesqrt(wg_sum(mrl_sq, tid) + 1e-12) : 1.0;
+            for (uint d = tid; d < mrl4; d += 256u) {
+                vec4 v = x_v4.data[d];
+                if (do_norm) {
+                    v = v * inv_rms * g_v4.data[d];
+                }
+                o_v4.data[d] = v * inv_l2;
+            }
+        } else {
+            float inv_rms = 1.0;
+            if (do_norm) {
+                float sq = 0.0;
+                for (uint d = tid; d < d_model; d += 256u) {
+                    float v = x_tok.data[d];
+                    sq += v * v;
+                }
+                inv_rms = inversesqrt(wg_sum(sq, tid) / float(d_model) + pc.eps);
+            }
+
+            float mrl_sq = 0.0;
+            if (do_l2) {
+                for (uint d = tid; d < d_mrl; d += 256u) {
+                    float v = x_tok.data[d];
+                    if (do_norm) {
+                        v = v * inv_rms * gamma.data[d];
+                    }
+                    mrl_sq += v * v;
+                }
+            }
+            float inv_l2 = do_l2 ? inversesqrt(wg_sum(mrl_sq, tid) + 1e-12) : 1.0;
+
+            for (uint d = tid; d < d_mrl; d += 256u) {
+                float v = x_tok.data[d];
+                if (do_norm) {
+                    v = v * inv_rms * gamma.data[d];
+                }
+                out_buf.data[d] = v * inv_l2;
+            }
+        }
+        return;
+    }
+
+    // Mean pooling FIRST over [start_tok .. end_tok), THEN Output RMSNorm, THEN MRL + L2
+    float mean_acc[32];
+    for (uint i = 0u; i < 32u; ++i) {
+        mean_acc[i] = 0.0;
+    }
+    uint count = end_tok - start_tok;
+    for (uint tok = start_tok; tok < end_tok; ++tok) {
+        F32RoBuf x_tok = F32RoBuf(pc.x_ptr + uint64_t(tok) * uint64_t(d_model) * uint64_t(4));
+        uint it = 0u;
+        for (uint d = tid; d < d_model && it < 32u; d += 256u, ++it) {
+            mean_acc[it] += x_tok.data[d];
+        }
+    }
+
+    float inv_cnt = 1.0 / float(count);
+    float sq = 0.0;
+    uint it = 0u;
+    for (uint d = tid; d < d_model && it < 32u; d += 256u, ++it) {
+        float v = mean_acc[it] * inv_cnt;
+        mean_acc[it] = v;
+        sq += v * v;
+    }
+    float inv_rms = do_norm ? inversesqrt(wg_sum(sq, tid) / float(d_model) + pc.eps) : 1.0;
+
+    float mrl_sq = 0.0;
+    it = 0u;
+    for (uint d = tid; d < d_mrl && it < 32u; d += 256u, ++it) {
+        float v = mean_acc[it];
+        if (do_norm) {
+            v = v * inv_rms * gamma.data[d];
+        }
+        mean_acc[it] = v;
+        mrl_sq += v * v;
+    }
+    float inv_l2 = do_l2 ? inversesqrt(wg_sum(mrl_sq, tid) + 1e-12) : 1.0;
+    it = 0u;
+    for (uint d = tid; d < d_mrl && it < 32u; d += 256u, ++it) {
+        out_buf.data[d] = mean_acc[it] * inv_l2;
+    }
+}

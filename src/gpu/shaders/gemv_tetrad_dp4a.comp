@@ -1,0 +1,247 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Uvec4RoBuf {
+    uvec4 data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer U32RoBuf {
+    uint data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer U16RoBuf {
+    uint16_t data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32RoBuf {
+    float data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32Buf {
+    float data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t w_ptr;
+    uint64_t x_q8_ptr;
+    uint64_t bias_ptr;
+    uint64_t out_ptr;
+    uint M;       // 1..4
+    uint N;       // out_dim (% 4 == 0)
+    uint K;       // in_dim (% 32 == 0)
+    uint flags;   // bit0: 0=Rowq8, 1=Blockq8; bit1: add_residual; bit3: GpuTcI8Row; bit4: GpuTcI8Group128
+} pc;
+
+shared float smem_warp[4][4][4];
+
+void accum_dp4a_block(
+    uint bk,
+    uint n_blocks,
+    uint M,
+    uint u_idx,
+    uint w_s,
+    float dw,
+    inout float acc0,
+    inout float acc1,
+    inout float acc2,
+    inout float acc3
+) {
+    {
+        U32RoBuf x_blk = U32RoBuf(pc.x_q8_ptr + uint64_t(bk) * uint64_t(40));
+        uint x_u = x_blk.data[u_idx];
+        float dx = uintBitsToFloat(x_blk.data[8]);
+        int p = dotPacked4x8AccSatEXT(int(w_s), int(x_u), 0);
+        p += subgroupShuffleXor(p, 4u);
+        p += subgroupShuffleXor(p, 2u);
+        p += subgroupShuffleXor(p, 1u);
+        if (u_idx == 0u) {
+            acc0 += float(p) * dx * dw;
+        }
+    }
+    if (M > 1u) {
+        U32RoBuf x_blk = U32RoBuf(pc.x_q8_ptr + (uint64_t(n_blocks) + uint64_t(bk)) * uint64_t(40));
+        uint x_u = x_blk.data[u_idx];
+        float dx = uintBitsToFloat(x_blk.data[8]);
+        int p = dotPacked4x8AccSatEXT(int(w_s), int(x_u), 0);
+        p += subgroupShuffleXor(p, 4u);
+        p += subgroupShuffleXor(p, 2u);
+        p += subgroupShuffleXor(p, 1u);
+        if (u_idx == 0u) {
+            acc1 += float(p) * dx * dw;
+        }
+    }
+    if (M > 2u) {
+        U32RoBuf x_blk = U32RoBuf(pc.x_q8_ptr + (uint64_t(2) * uint64_t(n_blocks) + uint64_t(bk)) * uint64_t(40));
+        uint x_u = x_blk.data[u_idx];
+        float dx = uintBitsToFloat(x_blk.data[8]);
+        int p = dotPacked4x8AccSatEXT(int(w_s), int(x_u), 0);
+        p += subgroupShuffleXor(p, 4u);
+        p += subgroupShuffleXor(p, 2u);
+        p += subgroupShuffleXor(p, 1u);
+        if (u_idx == 0u) {
+            acc2 += float(p) * dx * dw;
+        }
+    }
+    if (M > 3u) {
+        U32RoBuf x_blk = U32RoBuf(pc.x_q8_ptr + (uint64_t(3) * uint64_t(n_blocks) + uint64_t(bk)) * uint64_t(40));
+        uint x_u = x_blk.data[u_idx];
+        float dx = uintBitsToFloat(x_blk.data[8]);
+        int p = dotPacked4x8AccSatEXT(int(w_s), int(x_u), 0);
+        p += subgroupShuffleXor(p, 4u);
+        p += subgroupShuffleXor(p, 2u);
+        p += subgroupShuffleXor(p, 1u);
+        if (u_idx == 0u) {
+            acc3 += float(p) * dx * dw;
+        }
+    }
+}
+
+void main() {
+    uint t = gl_WorkGroupID.x;
+    uint total_tetrads = pc.N >> 2u;
+    if (t >= total_tetrads) {
+        return;
+    }
+
+    uint tid = gl_LocalInvocationID.x;
+    uint warp_id = tid >> 5u;
+    uint sub_lane = tid & 31u;
+    uint r_lane = sub_lane >> 3u;
+    uint u_idx = sub_lane & 7u;
+    uint n_blocks = pc.K >> 5u;
+    bool is_blockq8 = (pc.flags & 1u) != 0u;
+    bool add_res = (pc.flags & 2u) != 0u;
+    bool is_v2_row = (pc.flags & 8u) != 0u;
+    bool is_v2_g128 = (pc.flags & 16u) != 0u;
+    bool use_b_s16 = is_blockq8 || is_v2_g128;
+
+    uint nt16 = t >> 2u;
+    uint sub_t = t & 3u;
+    uint n_k_groups = pc.K >> 7u;
+    uint64_t tile16_stride = uint64_t(64u) + uint64_t(pc.K) * uint64_t(16u);
+    uint64_t tile16_base = pc.w_ptr + uint64_t(nt16) * tile16_stride;
+
+    uint64_t panel_bytes = uint64_t(total_tetrads) * uint64_t(n_blocks) * uint64_t(128);
+    uint64_t scales_ptr = pc.w_ptr + panel_bytes;
+    uint64_t w_tetrad_base = pc.w_ptr + uint64_t(t) * uint64_t(n_blocks) * uint64_t(128);
+    uint64_t s_tetrad_base = scales_ptr + uint64_t(t) * uint64_t(n_blocks) * uint64_t(8);
+
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+    float acc2 = 0.0;
+    float acc3 = 0.0;
+    uint M = min(pc.M, 4u);
+
+    if (is_v2_row) {
+        uint n_quads = n_blocks & ~3u;
+        for (uint b = warp_id * 4u; b < n_quads; b += 16u) {
+            uint64_t k_off = tile16_base + uint64_t(64u + b * 512u + sub_t * 128u);
+            uint w0 = U32RoBuf(k_off).data[sub_lane];
+            uint w1 = U32RoBuf(k_off + uint64_t(512u)).data[sub_lane];
+            uint w2 = U32RoBuf(k_off + uint64_t(1024u)).data[sub_lane];
+            uint w3 = U32RoBuf(k_off + uint64_t(1536u)).data[sub_lane];
+            accum_dp4a_block(b + 0u, n_blocks, M, u_idx, w0, 1.0, acc0, acc1, acc2, acc3);
+            accum_dp4a_block(b + 1u, n_blocks, M, u_idx, w1, 1.0, acc0, acc1, acc2, acc3);
+            accum_dp4a_block(b + 2u, n_blocks, M, u_idx, w2, 1.0, acc0, acc1, acc2, acc3);
+            accum_dp4a_block(b + 3u, n_blocks, M, u_idx, w3, 1.0, acc0, acc1, acc2, acc3);
+        }
+        for (uint b = n_quads + warp_id; b < n_blocks; b += 4u) {
+            uint w_s = U32RoBuf(tile16_base + uint64_t(64u + b * 512u + sub_t * 128u)).data[sub_lane];
+            accum_dp4a_block(b, n_blocks, M, u_idx, w_s, 1.0, acc0, acc1, acc2, acc3);
+        }
+    } else if (is_v2_g128) {
+        for (uint k_g = warp_id; k_g < n_k_groups; k_g += 4u) {
+            uint64_t st_base = pc.w_ptr + (uint64_t(nt16) * uint64_t(n_k_groups) + uint64_t(k_g)) * uint64_t(2080u);
+            float dw = unpackHalf2x16(uint(U16RoBuf(st_base).data[(sub_t << 2u) + r_lane])).x;
+            uint64_t k_off = st_base + uint64_t(32u + sub_t * 128u);
+            uint w0 = U32RoBuf(k_off).data[sub_lane];
+            uint w1 = U32RoBuf(k_off + uint64_t(512u)).data[sub_lane];
+            uint w2 = U32RoBuf(k_off + uint64_t(1024u)).data[sub_lane];
+            uint w3 = U32RoBuf(k_off + uint64_t(1536u)).data[sub_lane];
+            uint b0 = k_g << 2u;
+            accum_dp4a_block(b0 + 0u, n_blocks, M, u_idx, w0, dw, acc0, acc1, acc2, acc3);
+            accum_dp4a_block(b0 + 1u, n_blocks, M, u_idx, w1, dw, acc0, acc1, acc2, acc3);
+            accum_dp4a_block(b0 + 2u, n_blocks, M, u_idx, w2, dw, acc0, acc1, acc2, acc3);
+            accum_dp4a_block(b0 + 3u, n_blocks, M, u_idx, w3, dw, acc0, acc1, acc2, acc3);
+        }
+    } else {
+        uint comp = sub_lane & 3u;
+        uint q_off = sub_lane >> 2u;
+        uint n_quads = (gl_SubgroupSize == 32u) ? (n_blocks & ~3u) : 0u;
+
+        for (uint b = warp_id * 4u; b < n_quads; b += 16u) {
+            Uvec4RoBuf w4 = Uvec4RoBuf(w_tetrad_base + uint64_t(b) * uint64_t(128));
+            uvec4 wv = w4.data[sub_lane] ^ uvec4(0x80808080u);
+            for (uint k = 0u; k < 4u; ++k) {
+                uvec4 wq = subgroupShuffle(wv, (k << 3u) + q_off);
+                uint w_s = (comp == 0u) ? wq.x : ((comp == 1u) ? wq.y : ((comp == 2u) ? wq.z : wq.w));
+                uint bk = b + k;
+                float dw = 1.0;
+                if (is_blockq8) {
+                    U16RoBuf s_blk = U16RoBuf(s_tetrad_base + uint64_t(bk) * uint64_t(8));
+                    dw = unpackHalf2x16(uint(s_blk.data[r_lane])).x;
+                }
+                accum_dp4a_block(bk, n_blocks, M, u_idx, w_s, dw, acc0, acc1, acc2, acc3);
+            }
+        }
+
+        for (uint b = n_quads + warp_id; b < n_blocks; b += 4u) {
+            Uvec4RoBuf w4 = Uvec4RoBuf(w_tetrad_base + uint64_t(b) * uint64_t(128));
+            uvec4 wq;
+            if (gl_SubgroupSize == 32u) {
+                uvec4 wv = (sub_lane < 8u) ? (w4.data[sub_lane] ^ uvec4(0x80808080u)) : uvec4(0u);
+                wq = subgroupShuffle(wv, q_off);
+            } else {
+                wq = w4.data[q_off] ^ uvec4(0x80808080u);
+            }
+            uint w_s = (comp == 0u) ? wq.x : ((comp == 1u) ? wq.y : ((comp == 2u) ? wq.z : wq.w));
+            float dw = 1.0;
+            if (is_blockq8) {
+                U16RoBuf s_blk = U16RoBuf(s_tetrad_base + uint64_t(b) * uint64_t(8));
+                dw = unpackHalf2x16(uint(s_blk.data[r_lane])).x;
+            }
+            accum_dp4a_block(b, n_blocks, M, u_idx, w_s, dw, acc0, acc1, acc2, acc3);
+        }
+    }
+
+    if (u_idx == 0u) {
+        smem_warp[warp_id][r_lane][0] = acc0;
+        smem_warp[warp_id][r_lane][1] = acc1;
+        smem_warp[warp_id][r_lane][2] = acc2;
+        smem_warp[warp_id][r_lane][3] = acc3;
+    }
+    barrier();
+
+    if (tid < 16u) {
+        uint m = tid >> 2u;
+        uint r = tid & 3u;
+        if (m < M) {
+            float total = smem_warp[0][r][m] + smem_warp[1][r][m] + smem_warp[2][r][m] + smem_warp[3][r][m];
+            uint out_row = (t << 2u) + r;
+            if (!use_b_s16) {
+                if (is_v2_row) {
+                    total *= F32RoBuf(tile16_base).data[(sub_t << 2u) + r];
+                } else {
+                    total *= F32RoBuf(scales_ptr).data[out_row];
+                }
+            }
+            bool has_bias = (pc.bias_ptr != uint64_t(0));
+            uint64_t bias_addr = has_bias ? (pc.bias_ptr + uint64_t(out_row) * uint64_t(4)) : pc.w_ptr;
+            float b_val = F32RoBuf(bias_addr).data[0];
+            if (has_bias) {
+                total += b_val;
+            }
+            F32Buf out_row_buf = F32Buf(pc.out_ptr + uint64_t(m) * uint64_t(pc.N) * uint64_t(4));
+            if (add_res) {
+                total += out_row_buf.data[out_row];
+            }
+            out_row_buf.data[out_row] = total;
+        }
+    }
+}

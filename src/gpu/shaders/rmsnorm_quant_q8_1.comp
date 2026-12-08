@@ -1,0 +1,650 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer F32Buf {
+    float data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) coherent readonly buffer F32RoBuf {
+    float data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer U16RoBuf {
+    uint16_t data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 2) writeonly buffer U16WoBuf {
+    uint16_t data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer U32WoBuf {
+    uint data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer F32WoBuf {
+    float data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Uvec2RoBuf {
+    uvec2 data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 16) writeonly buffer Uvec4WoBuf {
+    uvec4 data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer Vec4Buf {
+    vec4 data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) coherent readonly buffer Vec4RoBuf {
+    vec4 data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer Vec4WoBuf {
+    vec4 data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t x_ptr;
+    uint64_t res_ptr;
+    uint64_t gamma_ptr;
+    uint64_t out_f32_ptr;
+    uint64_t out_q8_ptr;
+    uint64_t out_f16_ptr;
+    uint M;
+    uint K;
+    float eps;
+    uint flags; // bit0=add_res_inplace, bit1=write_q8_1, bit2=write_f32, bit3=only_residual_add, bit4=quant_only_no_norm, bit5=write_f16, bit6=x_is_bf16, bit7=write_x_f32_to_res, bit8=write_i8_sym (to out_f16_ptr), bit9=i8_per_row, bit10=x_is_f16, bit11=i8_g32, bit12=apply_fwht_128, bit13=skip_gamma
+} pc;
+
+shared float smem_warp[64];
+shared float smem_inv_rms;
+shared float smem_amax_warp[64];
+shared float smem_row_amax;
+
+float round_away_zero(float v) {
+    return (v >= 0.0) ? floor(v + 0.5) : -floor(-v + 0.5);
+}
+
+vec4 subgroup_fwht_128(vec4 v) {
+    vec4 s1 = vec4(v.x + v.y, v.x - v.y, v.z + v.w, v.z - v.w);
+    vec4 s2 = vec4(s1.x + s1.z, s1.y + s1.w, s1.x - s1.z, s1.y - s1.w);
+    uint lane = gl_SubgroupInvocationID;
+    for (uint m = 1u; m < 32u; m <<= 1u) {
+        vec4 p = subgroupShuffleXor(s2, m);
+        s2 = ((lane & m) == 0u) ? (s2 + p) : (p - s2);
+    }
+    return s2 * 0.08838834764831844;
+}
+
+vec4 unpack_bf16_u2(uvec2 p) {
+    return uintBitsToFloat(uvec4(
+        (p.x & 0xFFFFu) << 16u,
+        p.x & 0xFFFF0000u,
+        (p.y & 0xFFFFu) << 16u,
+        p.y & 0xFFFF0000u
+    ));
+}
+
+vec4 unpack_f16_u2(uvec2 p) {
+    vec2 a = unpackHalf2x16(p.x);
+    vec2 b = unpackHalf2x16(p.y);
+    return vec4(a.x, a.y, b.x, b.y);
+}
+
+vec4 load_gamma_v4(bool skip_gamma, uint64_t gamma_ptr, uint64_t safe_ptr, uint idx4) {
+    uint64_t addr = skip_gamma ? safe_ptr : (gamma_ptr + uint64_t(idx4) * uint64_t(16));
+    vec4 g = Vec4RoBuf(addr).data[0];
+    return skip_gamma ? vec4(1.0) : g;
+}
+
+float load_gamma_f32(bool skip_gamma, uint64_t gamma_ptr, uint64_t safe_ptr, uint idx) {
+    uint64_t addr = skip_gamma ? safe_ptr : (gamma_ptr + uint64_t(idx) * uint64_t(4));
+    float g = F32RoBuf(addr).data[0];
+    return skip_gamma ? 1.0 : g;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.M) {
+        return;
+    }
+
+    uint tid = gl_LocalInvocationID.x;
+    uint K = pc.K;
+    bool x_is_bf16 = (pc.flags & 64u) != 0u;
+    bool x_is_f16 = (pc.flags & 1024u) != 0u;
+    bool write_x_f32 = (pc.flags & 128u) != 0u;
+    uint64_t row_f32_bytes = uint64_t(row) * uint64_t(K) * uint64_t(4);
+    uint64_t row_x_bytes = (x_is_bf16 || x_is_f16) ? (uint64_t(row) * uint64_t(K) * uint64_t(2)) : row_f32_bytes;
+    bool is_vec4 = (K & 3u) == 0u;
+    uint K4 = K >> 2u;
+
+    F32Buf x_buf = F32Buf(pc.x_ptr + row_f32_bytes);
+    F32Buf res_buf = F32Buf(pc.res_ptr + row_f32_bytes);
+    Vec4Buf x_v4 = Vec4Buf(pc.x_ptr + row_f32_bytes);
+    Vec4Buf res_v4 = Vec4Buf(pc.res_ptr + row_f32_bytes);
+    U16RoBuf x_bf16_u16 = U16RoBuf(pc.x_ptr + row_x_bytes);
+    Uvec2RoBuf x_bf16_u2 = Uvec2RoBuf(pc.x_ptr + row_x_bytes);
+
+    if ((pc.flags & 8u) != 0u) {
+        if (is_vec4) {
+            for (uint k = tid; k < K4; k += 256u) {
+                x_v4.data[k] += res_v4.data[k];
+            }
+        } else {
+            for (uint k = tid; k < K; k += 256u) {
+                x_buf.data[k] += res_buf.data[k];
+            }
+        }
+        return;
+    }
+
+    bool quant_only = (pc.flags & 16u) != 0u;
+    bool do_res = !x_is_bf16 && !x_is_f16 && ((pc.flags & 1u) != 0u);
+    bool do_q8 = (pc.flags & 2u) != 0u && ((K & 31u) == 0u);
+    bool do_f32 = (pc.flags & 4u) != 0u;
+    bool do_f16 = (pc.flags & 32u) != 0u;
+    bool do_i8_sym = (pc.flags & 256u) != 0u && ((K & 31u) == 0u);
+    bool i8_req_per_row = (pc.flags & 512u) != 0u;
+    bool i8_req_g32 = (pc.flags & 2048u) != 0u;
+    bool apply_fwht_128 = (pc.flags & 4096u) != 0u && ((K & 127u) == 0u) && (gl_SubgroupSize == 32u);
+    bool skip_gamma = (pc.flags & 8192u) != 0u || (pc.gamma_ptr == uint64_t(0));
+    bool i8_g128 = do_i8_sym && !i8_req_per_row && !i8_req_g32 && ((K & 127u) == 0u) && (gl_SubgroupSize == 32u);
+    bool i8_g32 = do_i8_sym && !i8_req_per_row && !i8_g128 && (gl_SubgroupSize == 32u);
+    bool i8_per_row = do_i8_sym && !i8_g128 && !i8_g32;
+
+    if (!quant_only) {
+        float sum_sq = 0.0;
+        float amax_unscaled = 0.0;
+        if (is_vec4) {
+            for (uint k = tid; k < K4; k += 256u) {
+                vec4 v;
+                if (x_is_bf16) {
+                    v = unpack_bf16_u2(x_bf16_u2.data[k]);
+                    if (write_x_f32) {
+                        res_v4.data[k] = v;
+                    }
+                } else if (x_is_f16) {
+                    v = unpack_f16_u2(x_bf16_u2.data[k]);
+                    if (write_x_f32) {
+                        res_v4.data[k] = v;
+                    }
+                } else {
+                    v = x_v4.data[k];
+                    if (do_res) {
+                        v += res_v4.data[k];
+                        x_v4.data[k] = v;
+                    }
+                }
+                sum_sq += dot(v, v);
+                if (i8_per_row && !apply_fwht_128) {
+                    vec4 vg = v * load_gamma_v4(skip_gamma, pc.gamma_ptr, pc.x_ptr, k);
+                    amax_unscaled = max(amax_unscaled, max(max(abs(vg.x), abs(vg.y)), max(abs(vg.z), abs(vg.w))));
+                }
+            }
+        } else {
+            for (uint k = tid; k < K; k += 256u) {
+                float v;
+                if (x_is_bf16) {
+                    v = uintBitsToFloat(uint(x_bf16_u16.data[k]) << 16u);
+                    if (write_x_f32) {
+                        res_buf.data[k] = v;
+                    }
+                } else if (x_is_f16) {
+                    v = unpackHalf2x16(uint(x_bf16_u16.data[k])).x;
+                    if (write_x_f32) {
+                        res_buf.data[k] = v;
+                    }
+                } else {
+                    v = x_buf.data[k];
+                    if (do_res) {
+                        v += res_buf.data[k];
+                        x_buf.data[k] = v;
+                    }
+                }
+                sum_sq += v * v;
+            }
+        }
+
+        if (do_res || ((x_is_bf16 || x_is_f16) && write_x_f32)) {
+            memoryBarrierBuffer();
+        }
+        float sub_sum = subgroupAdd(sum_sq);
+        if (subgroupElect() && gl_SubgroupID < 64u) {
+            smem_warp[gl_SubgroupID] = sub_sum;
+        }
+        if (i8_per_row && !apply_fwht_128) {
+            float sub_amax = subgroupMax(amax_unscaled);
+            if (subgroupElect() && gl_SubgroupID < 64u) {
+                smem_amax_warp[gl_SubgroupID] = sub_amax;
+            }
+        }
+        barrier();
+
+        if (tid == 0u) {
+            float total_sq = 0.0;
+            float total_amax = 0.0;
+            uint n_sub = min(gl_NumSubgroups, 64u);
+            for (uint s = 0u; s < n_sub; ++s) {
+                total_sq += smem_warp[s];
+                if (i8_per_row && !apply_fwht_128) {
+                    total_amax = max(total_amax, smem_amax_warp[s]);
+                }
+            }
+            float inv_rms_val = inversesqrt(total_sq / float(K) + pc.eps);
+            smem_inv_rms = inv_rms_val;
+            if (i8_per_row && !apply_fwht_128) {
+                smem_row_amax = total_amax * inv_rms_val;
+            }
+        }
+        barrier();
+    }
+
+    float inv_rms = quant_only ? 1.0 : smem_inv_rms;
+    bool use_16bit_p2 = (x_is_bf16 || x_is_f16) && (!write_x_f32 || quant_only);
+    bool read_bf16_p2 = use_16bit_p2 && x_is_bf16;
+    bool read_f16_p2 = use_16bit_p2 && x_is_f16;
+    uint64_t x_read_f32_base = ((x_is_bf16 || x_is_f16) && write_x_f32 && !quant_only) ? pc.res_ptr : pc.x_ptr;
+    F32RoBuf x_ro_f32 = F32RoBuf(x_read_f32_base + row_f32_bytes);
+    Vec4RoBuf x_ro_v4 = Vec4RoBuf(x_read_f32_base + row_f32_bytes);
+
+    F32Buf out_f32 = F32Buf(pc.out_f32_ptr + row_f32_bytes);
+    Vec4WoBuf out_f32_v4 = Vec4WoBuf(pc.out_f32_ptr + row_f32_bytes);
+    uint64_t row_f16_bytes = uint64_t(row) * uint64_t(K) * uint64_t(2);
+    U16WoBuf out_f16 = U16WoBuf(pc.out_f16_ptr + row_f16_bytes);
+    U32WoBuf out_f16_u32 = U32WoBuf(pc.out_f16_ptr + row_f16_bytes);
+    Uvec4WoBuf out_f16_u4 = Uvec4WoBuf(pc.out_f16_ptr + row_f16_bytes);
+
+    if (apply_fwht_128) {
+        uint warp_id = tid >> 5u;
+        uint lane = tid & 31u;
+        uint n_groups = K >> 7u;
+
+        if (i8_per_row) {
+            float lmax = 0.0;
+            for (uint g = warp_id; g < n_groups; g += 8u) {
+                uint k4 = (g << 5u) + lane;
+                vec4 xv = read_bf16_p2
+                    ? unpack_bf16_u2(x_bf16_u2.data[k4])
+                    : (read_f16_p2 ? unpack_f16_u2(x_bf16_u2.data[k4]) : x_ro_v4.data[k4]);
+                vec4 nv = quant_only ? xv : (xv * inv_rms * load_gamma_v4(skip_gamma, pc.gamma_ptr, pc.x_ptr, k4));
+                nv = subgroup_fwht_128(nv);
+                lmax = max(lmax, max(max(abs(nv.x), abs(nv.y)), max(abs(nv.z), abs(nv.w))));
+            }
+            float sub_amax = subgroupMax(lmax);
+            if (subgroupElect() && gl_SubgroupID < 64u) {
+                smem_amax_warp[gl_SubgroupID] = sub_amax;
+            }
+            barrier();
+            if (tid == 0u) {
+                float total_amax = 0.0;
+                uint n_sub = min(gl_NumSubgroups, 64u);
+                for (uint s = 0u; s < n_sub; ++s) {
+                    total_amax = max(total_amax, smem_amax_warp[s]);
+                }
+                smem_row_amax = total_amax;
+            }
+            barrier();
+        }
+
+        uint64_t scales_base = pc.out_f16_ptr + ((uint64_t(pc.M) * uint64_t(K) + uint64_t(255u)) & ~uint64_t(255u));
+        U32WoBuf out_i8 = U32WoBuf(pc.out_f16_ptr + uint64_t(row) * uint64_t(K));
+        uint n_q8_blocks = K >> 5u;
+        U32WoBuf out_q8 = U32WoBuf(pc.out_q8_ptr + uint64_t(row) * uint64_t(n_q8_blocks) * uint64_t(40));
+        F32WoBuf out_sc = F32WoBuf(scales_base + uint64_t(row) * (i8_g128 ? uint64_t(n_groups) : (i8_g32 ? uint64_t(n_q8_blocks) : uint64_t(0))) * uint64_t(4));
+
+        for (uint g = warp_id; g < n_groups; g += 8u) {
+            uint k4 = (g << 5u) + lane;
+            vec4 xv = read_bf16_p2
+                ? unpack_bf16_u2(x_bf16_u2.data[k4])
+                : (read_f16_p2 ? unpack_f16_u2(x_bf16_u2.data[k4]) : x_ro_v4.data[k4]);
+            vec4 nv = quant_only ? xv : (xv * inv_rms * load_gamma_v4(skip_gamma, pc.gamma_ptr, pc.x_ptr, k4));
+
+            if (do_f32) {
+                out_f32_v4.data[k4] = nv;
+            }
+            nv = subgroup_fwht_128(nv);
+            if (do_f16 && !do_i8_sym) {
+                vec4 vc = clamp(nv, -65504.0, 65504.0);
+                out_f16_u32.data[k4 * 2u + 0u] = packHalf2x16(vc.xy);
+                out_f16_u32.data[k4 * 2u + 1u] = packHalf2x16(vc.zw);
+            }
+            if (do_i8_sym) {
+                float amax;
+                if (i8_g128) {
+                    float lmax = max(max(abs(nv.x), abs(nv.y)), max(abs(nv.z), abs(nv.w)));
+                    amax = subgroupMax(lmax);
+                } else if (i8_g32) {
+                    float a = max(max(abs(nv.x), abs(nv.y)), max(abs(nv.z), abs(nv.w)));
+                    a = max(a, subgroupShuffleXor(a, 1u));
+                    a = max(a, subgroupShuffleXor(a, 2u));
+                    amax = max(a, subgroupShuffleXor(a, 4u));
+                } else {
+                    amax = smem_row_amax;
+                }
+                float d = amax / 127.0;
+                float id = (amax > 0.0) ? (127.0 / amax) : 0.0;
+                int q0 = clamp(int(round_away_zero(nv.x * id)), -127, 127);
+                int q1 = clamp(int(round_away_zero(nv.y * id)), -127, 127);
+                int q2 = clamp(int(round_away_zero(nv.z * id)), -127, 127);
+                int q3 = clamp(int(round_away_zero(nv.w * id)), -127, 127);
+                out_i8.data[k4] = uint(q0 & 0xFF) | (uint(q1 & 0xFF) << 8u) | (uint(q2 & 0xFF) << 16u) | (uint(q3 & 0xFF) << 24u);
+                if (i8_g128) {
+                    if (lane == 0u) {
+                        out_sc.data[g] = d;
+                    }
+                } else if (i8_g32) {
+                    if ((lane & 7u) == 0u) {
+                        out_sc.data[(g << 2u) + (lane >> 3u)] = d;
+                    }
+                } else if (g == 0u && lane == 0u) {
+                    F32WoBuf(scales_base).data[row] = d;
+                }
+            }
+            if (do_q8) {
+                float a = max(max(abs(nv.x), abs(nv.y)), max(abs(nv.z), abs(nv.w)));
+                a = max(a, subgroupShuffleXor(a, 1u));
+                a = max(a, subgroupShuffleXor(a, 2u));
+                float amax = max(a, subgroupShuffleXor(a, 4u));
+                float d = amax / 127.0;
+                float id = (amax > 0.0) ? (127.0 / amax) : 0.0;
+                int q0 = clamp(int(round_away_zero(nv.x * id)), -127, 127);
+                int q1 = clamp(int(round_away_zero(nv.y * id)), -127, 127);
+                int q2 = clamp(int(round_away_zero(nv.z * id)), -127, 127);
+                int q3 = clamp(int(round_away_zero(nv.w * id)), -127, 127);
+                int s = q0 + q1 + q2 + q3;
+                s += subgroupShuffleXor(s, 1u);
+                s += subgroupShuffleXor(s, 2u);
+                s += subgroupShuffleXor(s, 4u);
+                uint b = (g << 2u) + (lane >> 3u);
+                uint blk_u32 = b * 10u;
+                out_q8.data[blk_u32 + (lane & 7u)] = uint(q0 & 0xFF) | (uint(q1 & 0xFF) << 8u) | (uint(q2 & 0xFF) << 16u) | (uint(q3 & 0xFF) << 24u);
+                if ((lane & 7u) == 0u) {
+                    out_q8.data[blk_u32 + 8u] = floatBitsToUint(d);
+                    out_q8.data[blk_u32 + 9u] = uint(s);
+                }
+            }
+        }
+        return;
+    }
+
+    bool did_i8_sym = do_i8_sym && !do_f16;
+    if (did_i8_sym) {
+        uint64_t scales_base = pc.out_f16_ptr + ((uint64_t(pc.M) * uint64_t(K) + uint64_t(255u)) & ~uint64_t(255u));
+        U32WoBuf out_i8 = U32WoBuf(pc.out_f16_ptr + uint64_t(row) * uint64_t(K));
+        if (i8_g128) {
+            uint warp_id = tid >> 5u;
+            uint lane = tid & 31u;
+            uint n_groups = K >> 7u;
+            F32WoBuf out_sc = F32WoBuf(scales_base + uint64_t(row) * uint64_t(n_groups) * uint64_t(4));
+            for (uint g = warp_id; g < n_groups; g += 8u) {
+                uint k4 = (g << 5u) + lane;
+                vec4 xv = read_bf16_p2
+                    ? unpack_bf16_u2(x_bf16_u2.data[k4])
+                    : (read_f16_p2 ? unpack_f16_u2(x_bf16_u2.data[k4]) : x_ro_v4.data[k4]);
+                vec4 nv = quant_only ? xv : (xv * inv_rms * load_gamma_v4(skip_gamma, pc.gamma_ptr, pc.x_ptr, k4));
+                if (do_f32) {
+                    out_f32_v4.data[k4] = nv;
+                }
+                float lmax = max(max(abs(nv.x), abs(nv.y)), max(abs(nv.z), abs(nv.w)));
+                float amax = subgroupMax(lmax);
+                float d = amax / 127.0;
+                float id = (amax > 0.0) ? (127.0 / amax) : 0.0;
+                int q0 = clamp(int(round_away_zero(nv.x * id)), -127, 127);
+                int q1 = clamp(int(round_away_zero(nv.y * id)), -127, 127);
+                int q2 = clamp(int(round_away_zero(nv.z * id)), -127, 127);
+                int q3 = clamp(int(round_away_zero(nv.w * id)), -127, 127);
+                out_i8.data[k4] = uint(q0 & 0xFF) | (uint(q1 & 0xFF) << 8u) | (uint(q2 & 0xFF) << 16u) | (uint(q3 & 0xFF) << 24u);
+                if (lane == 0u) {
+                    out_sc.data[g] = d;
+                }
+            }
+        } else if (i8_g32) {
+            uint warp_id = tid >> 5u;
+            uint lane = tid & 31u;
+            uint n_blocks = K >> 5u;
+            F32WoBuf out_sc = F32WoBuf(scales_base + uint64_t(row) * uint64_t(n_blocks) * uint64_t(4));
+            for (uint b = warp_id; b < n_blocks; b += 8u) {
+                uint k = (b << 5u) + lane;
+                float xv = read_bf16_p2
+                    ? uintBitsToFloat(uint(x_bf16_u16.data[k]) << 16u)
+                    : (read_f16_p2 ? unpackHalf2x16(uint(x_bf16_u16.data[k])).x : x_ro_f32.data[k]);
+                float nv = quant_only ? xv : (xv * inv_rms * load_gamma_f32(skip_gamma, pc.gamma_ptr, pc.x_ptr, k));
+                if (do_f32) {
+                    out_f32.data[k] = nv;
+                }
+                float amax = subgroupMax(abs(nv));
+                float d = amax / 127.0;
+                float id = (amax > 0.0) ? (127.0 / amax) : 0.0;
+                int q = clamp(int(round_away_zero(nv * id)), -127, 127);
+                uint qb = uint(q & 0xFF);
+                uint base_lane = lane & ~3u;
+                uint q0 = subgroupShuffle(qb, base_lane + 0u);
+                uint q1 = subgroupShuffle(qb, base_lane + 1u);
+                uint q2 = subgroupShuffle(qb, base_lane + 2u);
+                uint q3 = subgroupShuffle(qb, base_lane + 3u);
+                if ((lane & 3u) == 0u) {
+                    out_i8.data[(b << 3u) + (lane >> 2u)] = q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
+                }
+                if (lane == 0u) {
+                    out_sc.data[b] = d;
+                }
+            }
+        } else {
+            if (quant_only) {
+                float lmax = 0.0;
+                for (uint k4 = tid; k4 < K4; k4 += 256u) {
+                    vec4 xv = read_bf16_p2
+                        ? unpack_bf16_u2(x_bf16_u2.data[k4])
+                        : (read_f16_p2 ? unpack_f16_u2(x_bf16_u2.data[k4]) : x_ro_v4.data[k4]);
+                    lmax = max(lmax, max(max(abs(xv.x), abs(xv.y)), max(abs(xv.z), abs(xv.w))));
+                }
+                float sub_amax = subgroupMax(lmax);
+                if (subgroupElect() && gl_SubgroupID < 64u) {
+                    smem_amax_warp[gl_SubgroupID] = sub_amax;
+                }
+                barrier();
+                if (tid == 0u) {
+                    float total_amax = 0.0;
+                    uint n_sub = min(gl_NumSubgroups, 64u);
+                    for (uint s = 0u; s < n_sub; ++s) {
+                        total_amax = max(total_amax, smem_amax_warp[s]);
+                    }
+                    smem_row_amax = total_amax;
+                }
+                barrier();
+            }
+            float amax = smem_row_amax;
+            float d = amax / 127.0;
+            float id = (amax > 0.0) ? (127.0 / amax) : 0.0;
+            for (uint k4 = tid; k4 < K4; k4 += 256u) {
+                vec4 xv = read_bf16_p2
+                    ? unpack_bf16_u2(x_bf16_u2.data[k4])
+                    : (read_f16_p2 ? unpack_f16_u2(x_bf16_u2.data[k4]) : x_ro_v4.data[k4]);
+                vec4 nv = quant_only ? xv : (xv * inv_rms * load_gamma_v4(skip_gamma, pc.gamma_ptr, pc.x_ptr, k4));
+                if (do_f32) {
+                    out_f32_v4.data[k4] = nv;
+                }
+                int q0 = clamp(int(round_away_zero(nv.x * id)), -127, 127);
+                int q1 = clamp(int(round_away_zero(nv.y * id)), -127, 127);
+                int q2 = clamp(int(round_away_zero(nv.z * id)), -127, 127);
+                int q3 = clamp(int(round_away_zero(nv.w * id)), -127, 127);
+                out_i8.data[k4] = uint(q0 & 0xFF) | (uint(q1 & 0xFF) << 8u) | (uint(q2 & 0xFF) << 16u) | (uint(q3 & 0xFF) << 24u);
+            }
+            if (tid == 0u) {
+                F32WoBuf(scales_base).data[row] = d;
+            }
+        }
+    }
+
+    if (do_q8 && gl_SubgroupSize == 32u) {
+        uint warp_id = tid >> 5u;
+        uint lane = tid & 31u;
+        uint n_blocks = K >> 5u;
+        U32WoBuf out_q8 = U32WoBuf(pc.out_q8_ptr + uint64_t(row) * uint64_t(n_blocks) * uint64_t(40));
+
+        for (uint b = warp_id; b < n_blocks; b += 8u) {
+            uint k = (b << 5u) + lane;
+            float xv = read_bf16_p2
+                ? uintBitsToFloat(uint(x_bf16_u16.data[k]) << 16u)
+                : (read_f16_p2 ? unpackHalf2x16(uint(x_bf16_u16.data[k])).x : x_ro_f32.data[k]);
+            float nv = quant_only ? xv : (xv * inv_rms * load_gamma_f32(skip_gamma, pc.gamma_ptr, pc.x_ptr, k));
+            if (do_f32 && !did_i8_sym) {
+                out_f32.data[k] = nv;
+            }
+            if (do_f16) {
+                float nv_c = clamp(nv, -65504.0, 65504.0);
+                float nv_pair = subgroupShuffleXor(nv_c, 1u);
+                if ((lane & 1u) == 0u) {
+                    out_f16_u32.data[k >> 1u] = packHalf2x16(vec2(nv_c, nv_pair));
+                }
+            }
+            float amax = subgroupMax(abs(nv));
+            float d = amax / 127.0;
+            float id = (amax > 0.0) ? (127.0 / amax) : 0.0;
+            int q = clamp(int(round_away_zero(nv * id)), -127, 127);
+            int s = subgroupAdd(q);
+
+            uint qb = uint(q & 0xFF);
+            uint base_lane = lane & ~3u;
+            uint q0 = subgroupShuffle(qb, base_lane + 0u);
+            uint q1 = subgroupShuffle(qb, base_lane + 1u);
+            uint q2 = subgroupShuffle(qb, base_lane + 2u);
+            uint q3 = subgroupShuffle(qb, base_lane + 3u);
+
+            uint blk_u32 = b * 10u;
+            if ((lane & 3u) == 0u) {
+                out_q8.data[blk_u32 + (lane >> 2u)] = q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
+            }
+            if (lane == 0u) {
+                out_q8.data[blk_u32 + 8u] = floatBitsToUint(d);
+                out_q8.data[blk_u32 + 9u] = uint(s);
+            }
+        }
+    } else if (do_q8) {
+        if ((do_f32 && !did_i8_sym) || do_f16) {
+            if (is_vec4) {
+                for (uint k = tid; k < K4; k += 256u) {
+                    vec4 xv = read_bf16_p2
+                        ? unpack_bf16_u2(x_bf16_u2.data[k])
+                        : (read_f16_p2 ? unpack_f16_u2(x_bf16_u2.data[k]) : x_ro_v4.data[k]);
+                    vec4 v = quant_only ? xv : (xv * inv_rms * load_gamma_v4(skip_gamma, pc.gamma_ptr, pc.x_ptr, k));
+                    if (do_f32 && !did_i8_sym) {
+                        out_f32_v4.data[k] = v;
+                    }
+                    if (do_f16) {
+                        vec4 vc = clamp(v, -65504.0, 65504.0);
+                        out_f16_u32.data[k * 2u + 0u] = packHalf2x16(vc.xy);
+                        out_f16_u32.data[k * 2u + 1u] = packHalf2x16(vc.zw);
+                    }
+                }
+            } else {
+                for (uint k = tid; k < K; k += 256u) {
+                    float xv = read_bf16_p2
+                        ? uintBitsToFloat(uint(x_bf16_u16.data[k]) << 16u)
+                        : (read_f16_p2 ? unpackHalf2x16(uint(x_bf16_u16.data[k])).x : x_ro_f32.data[k]);
+                    float v = quant_only ? xv : (xv * inv_rms * load_gamma_f32(skip_gamma, pc.gamma_ptr, pc.x_ptr, k));
+                    if (do_f32 && !did_i8_sym) {
+                        out_f32.data[k] = v;
+                    }
+                    if (do_f16) {
+                        out_f16.data[k] = uint16_t(packHalf2x16(vec2(clamp(v, -65504.0, 65504.0), 0.0)) & 0xFFFFu);
+                    }
+                }
+            }
+        }
+        uint n_blocks = K >> 5u;
+        U32WoBuf out_q8 = U32WoBuf(pc.out_q8_ptr + uint64_t(row) * uint64_t(n_blocks) * uint64_t(40));
+        for (uint b = tid; b < n_blocks; b += 256u) {
+            uint base_k = b << 5u;
+            float vals[32];
+            float amax = 0.0;
+            for (uint j = 0u; j < 32u; ++j) {
+                uint idx = base_k + j;
+                float xv = read_bf16_p2
+                    ? uintBitsToFloat(uint(x_bf16_u16.data[idx]) << 16u)
+                    : (read_f16_p2 ? unpackHalf2x16(uint(x_bf16_u16.data[idx])).x : x_ro_f32.data[idx]);
+                float nv = quant_only ? xv : (xv * inv_rms * load_gamma_f32(skip_gamma, pc.gamma_ptr, pc.x_ptr, idx));
+                vals[j] = nv;
+                amax = max(amax, abs(nv));
+            }
+            float d = amax / 127.0;
+            float id = (amax > 0.0) ? (127.0 / amax) : 0.0;
+            int s = 0;
+            uint blk_u32 = b * 10u;
+            for (uint u = 0u; u < 8u; ++u) {
+                uint packed = 0u;
+                for (uint j = 0u; j < 4u; ++j) {
+                    int q = clamp(int(round_away_zero(vals[u * 4u + j] * id)), -127, 127);
+                    s += q;
+                    packed |= uint(q & 0xFF) << (j * 8u);
+                }
+                out_q8.data[blk_u32 + u] = packed;
+            }
+            out_q8.data[blk_u32 + 8u] = floatBitsToUint(d);
+            out_q8.data[blk_u32 + 9u] = uint(s);
+        }
+    } else if (do_f16 && (K & 7u) == 0u) {
+        uint K8 = K >> 3u;
+        for (uint k8 = tid; k8 < K8; k8 += 256u) {
+            uint v4_idx = k8 << 1u;
+            vec4 a0 = read_bf16_p2
+                ? unpack_bf16_u2(x_bf16_u2.data[v4_idx + 0u])
+                : (read_f16_p2 ? unpack_f16_u2(x_bf16_u2.data[v4_idx + 0u]) : x_ro_v4.data[v4_idx + 0u]);
+            vec4 a1 = read_bf16_p2
+                ? unpack_bf16_u2(x_bf16_u2.data[v4_idx + 1u])
+                : (read_f16_p2 ? unpack_f16_u2(x_bf16_u2.data[v4_idx + 1u]) : x_ro_v4.data[v4_idx + 1u]);
+            if (!quant_only && !skip_gamma) {
+                a0 = a0 * inv_rms * load_gamma_v4(false, pc.gamma_ptr, pc.x_ptr, v4_idx + 0u);
+                a1 = a1 * inv_rms * load_gamma_v4(false, pc.gamma_ptr, pc.x_ptr, v4_idx + 1u);
+            } else if (!quant_only) {
+                a0 = a0 * inv_rms;
+                a1 = a1 * inv_rms;
+            }
+            if (do_f32 && !did_i8_sym) {
+                out_f32_v4.data[v4_idx + 0u] = a0;
+                out_f32_v4.data[v4_idx + 1u] = a1;
+            }
+            vec4 c0 = clamp(a0, -65504.0, 65504.0);
+            vec4 c1 = clamp(a1, -65504.0, 65504.0);
+            out_f16_u4.data[k8] = uvec4(
+                packHalf2x16(c0.xy),
+                packHalf2x16(c0.zw),
+                packHalf2x16(c1.xy),
+                packHalf2x16(c1.zw)
+            );
+        }
+    } else if ((do_f32 && !did_i8_sym) || do_f16) {
+        if (is_vec4) {
+            for (uint k = tid; k < K4; k += 256u) {
+                vec4 xv = read_bf16_p2
+                    ? unpack_bf16_u2(x_bf16_u2.data[k])
+                    : (read_f16_p2 ? unpack_f16_u2(x_bf16_u2.data[k]) : x_ro_v4.data[k]);
+                vec4 v = quant_only ? xv : (xv * inv_rms * load_gamma_v4(skip_gamma, pc.gamma_ptr, pc.x_ptr, k));
+                if (do_f32 && !did_i8_sym) {
+                    out_f32_v4.data[k] = v;
+                }
+                if (do_f16) {
+                    vec4 vc = clamp(v, -65504.0, 65504.0);
+                    out_f16_u32.data[k * 2u + 0u] = packHalf2x16(vc.xy);
+                    out_f16_u32.data[k * 2u + 1u] = packHalf2x16(vc.zw);
+                }
+            }
+        } else {
+            for (uint k = tid; k < K; k += 256u) {
+                float xv = read_bf16_p2
+                    ? uintBitsToFloat(uint(x_bf16_u16.data[k]) << 16u)
+                    : (read_f16_p2 ? unpackHalf2x16(uint(x_bf16_u16.data[k])).x : x_ro_f32.data[k]);
+                float v = quant_only ? xv : (xv * inv_rms * load_gamma_f32(skip_gamma, pc.gamma_ptr, pc.x_ptr, k));
+                if (do_f32 && !did_i8_sym) {
+                    out_f32.data[k] = v;
+                }
+                if (do_f16) {
+                    out_f16.data[k] = uint16_t(packHalf2x16(vec2(clamp(v, -65504.0, 65504.0), 0.0)) & 0xFFFFu);
+                }
+            }
+        }
+    }
+}

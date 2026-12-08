@@ -1,0 +1,589 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Flash-Attention GQA over Head-Major KV cache `[H_kv, kv_stride, head_dim]`.
+// Features:
+// - GQA head-sharing across the 4 warps of a 128-thread WG:
+//   - flags bit3 (gqa_group_4): 4 Q heads x 1 token sharing kv_h
+//   - flags bit2 (gqa_group_2): 2 Q heads x 2 tokens sharing kv_h
+//   - default (gqa_group_1):    1 Q head  x 4 tokens
+// - 8 KiB shared memory tile (`BC = 16` for `head_dim <= 128`) for 100% SM occupancy
+// - `vec4` 128-bit coalesced global K/V loads
+// - 4-key unrolled Q*K^T dot product with 4-way butterfly subgroup reduction
+// - Fused direct BlockQ8_1 output quantization (eliminates extra quant_only pass)
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32RoBuf {
+    float data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer F32WoBuf {
+    float data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Vec4RoBuf {
+    vec4 data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer U32RoBuf {
+    uint data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer U16RoBuf {
+    uint16_t data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 2) writeonly buffer U16WoBuf {
+    uint16_t data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer U32WoBuf {
+    uint data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Uvec2RoBuf {
+    uvec2 data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Uvec4RoBuf {
+    uvec4 data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t q_ptr;
+    uint64_t k_hm_ptr;
+    uint64_t v_hm_ptr;
+    uint64_t out_ptr;
+    uint64_t q_pos_ptr;
+    uint64_t kv_blocked_ptr;
+    uint64_t doc_span_ptr;
+    uint64_t attn_weights_ptr;
+    uint64_t out_q8_ptr;
+    uint M;
+    uint kv_len;
+    uint kv_stride;
+    uint H_q;
+    uint H_kv;
+    uint head_dim;
+    uint pos_offset;
+    uint mask_type; // 0=Causal, 1=Bidirectional, 2=BranchedCausal
+    float scale;
+    uint flags;     // bit0=write_f32, bit1=write_q8_1, bit2=gqa_group_2, bit3=gqa_group_4, bit4=write_f16, bit5=kv_is_f16, bit7=apply_fwht_128
+} pc;
+
+shared float tile_kv[2048];
+shared uint smem_t_bounds[2];
+shared float smem_red[4][32];
+
+float round_away_zero(float v) {
+    return (v >= 0.0) ? floor(v + 0.5) : -floor(-v + 0.5);
+}
+
+float warp32_sum_smem(float v, uint warp_id, uint lane) {
+    smem_red[warp_id][lane] = v;
+    barrier();
+    if (lane < 16u) {
+        smem_red[warp_id][lane] += smem_red[warp_id][lane + 16u];
+    }
+    barrier();
+    if (lane < 8u) {
+        smem_red[warp_id][lane] += smem_red[warp_id][lane + 8u];
+    }
+    barrier();
+    if (lane < 4u) {
+        smem_red[warp_id][lane] += smem_red[warp_id][lane + 4u];
+    }
+    barrier();
+    if (lane < 2u) {
+        smem_red[warp_id][lane] += smem_red[warp_id][lane + 2u];
+    }
+    barrier();
+    if (lane == 0u) {
+        smem_red[warp_id][0] += smem_red[warp_id][1];
+    }
+    barrier();
+    float res = smem_red[warp_id][0];
+    barrier();
+    return res;
+}
+
+bool is_pos_allowed(uint q_pos, uint t, uint mask_type, bool has_blocked) {
+    if (mask_type == 1u) {
+        return true;
+    }
+    if (t > q_pos) {
+        return false;
+    }
+    bool check_blk = (mask_type == 2u) && (t != q_pos) && has_blocked;
+    uint64_t blk_addr = check_blk ? (pc.kv_blocked_ptr + uint64_t(t) * uint64_t(4)) : pc.q_ptr;
+    uint blk_val = U32RoBuf(blk_addr).data[0];
+    return check_blk ? (blk_val == 0u) : true;
+}
+
+void load_kv_to_tile(uint64_t tile_addr, uint bc_act, uint head_dim, bool kv_is_f16, bool use_vec4, uint tid) {
+    uint total_elems = bc_act * head_dim;
+    if (kv_is_f16) {
+        if ((head_dim & 7u) == 0u) {
+            uint total_u4 = total_elems >> 3u;
+            Uvec4RoBuf ku4 = Uvec4RoBuf(tile_addr);
+            for (uint idx = tid; idx < total_u4; idx += 128u) {
+                uvec4 raw = ku4.data[idx];
+                vec2 p0 = unpackHalf2x16(raw.x);
+                vec2 p1 = unpackHalf2x16(raw.y);
+                vec2 p2 = unpackHalf2x16(raw.z);
+                vec2 p3 = unpackHalf2x16(raw.w);
+                uint b = idx << 3u;
+                tile_kv[b + 0u] = p0.x;
+                tile_kv[b + 1u] = p0.y;
+                tile_kv[b + 2u] = p1.x;
+                tile_kv[b + 3u] = p1.y;
+                tile_kv[b + 4u] = p2.x;
+                tile_kv[b + 5u] = p2.y;
+                tile_kv[b + 6u] = p3.x;
+                tile_kv[b + 7u] = p3.y;
+            }
+        } else if ((total_elems & 1u) == 0u) {
+            uint total_u32 = total_elems >> 1u;
+            U32RoBuf ku32 = U32RoBuf(tile_addr);
+            for (uint idx = tid; idx < total_u32; idx += 128u) {
+                vec2 p0 = unpackHalf2x16(ku32.data[idx]);
+                uint b = idx << 1u;
+                tile_kv[b + 0u] = p0.x;
+                tile_kv[b + 1u] = p0.y;
+            }
+        } else {
+            U16RoBuf ku16 = U16RoBuf(tile_addr);
+            for (uint idx = tid; idx < total_elems; idx += 128u) {
+                tile_kv[idx] = unpackHalf2x16(uint(ku16.data[idx])).x;
+            }
+        }
+    } else if (use_vec4) {
+        uint total_v4 = total_elems >> 2u;
+        Vec4RoBuf kv4 = Vec4RoBuf(tile_addr);
+        for (uint idx = tid; idx < total_v4; idx += 128u) {
+            vec4 v = kv4.data[idx];
+            uint b = idx << 2u;
+            tile_kv[b + 0u] = v.x;
+            tile_kv[b + 1u] = v.y;
+            tile_kv[b + 2u] = v.z;
+            tile_kv[b + 3u] = v.w;
+        }
+    } else {
+        F32RoBuf kf = F32RoBuf(tile_addr);
+        for (uint idx = tid; idx < total_elems; idx += 128u) {
+            tile_kv[idx] = kf.data[idx];
+        }
+    }
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint warp_id = tid >> 5u;
+    uint lane = tid & 31u;
+
+    uint gqa_ratio = pc.H_q / pc.H_kv;
+    uint h;
+    uint kv_h;
+    uint p;
+
+    if ((pc.flags & 8u) != 0u) {
+        kv_h = gl_WorkGroupID.x;
+        h = kv_h * 4u + warp_id;
+        p = gl_WorkGroupID.y;
+        if (kv_h >= pc.H_kv || p >= pc.M) {
+            return;
+        }
+    } else if ((pc.flags & 4u) != 0u) {
+        kv_h = gl_WorkGroupID.x;
+        h = kv_h * 2u + (warp_id & 1u);
+        p = gl_WorkGroupID.y * 2u + (warp_id >> 1u);
+        if (kv_h >= pc.H_kv || gl_WorkGroupID.y * 2u >= pc.M) {
+            return;
+        }
+    } else {
+        h = gl_WorkGroupID.x;
+        kv_h = h / gqa_ratio;
+        p = gl_WorkGroupID.y * 4u + warp_id;
+        if (h >= pc.H_q || gl_WorkGroupID.y * 4u >= pc.M) {
+            return;
+        }
+    }
+
+    bool active_tok = (p < pc.M) && (h < pc.H_q);
+    uint head_dim = pc.head_dim;
+    uint kv_len = pc.kv_len;
+
+    uint BC = (head_dim <= 128u) ? 16u : ((head_dim <= 256u) ? 8u : 4u);
+    uint d_iters = (head_dim + 31u) >> 5u;
+    bool use_vec4 = (head_dim & 3u) == 0u;
+
+    uint my_t_start = 0u;
+    uint my_t_end = kv_len;
+    bool has_q_pos = active_tok && (pc.q_pos_ptr != uint64_t(0));
+    uint64_t q_pos_addr = has_q_pos ? (pc.q_pos_ptr + uint64_t(p) * uint64_t(4)) : pc.q_ptr;
+    uint q_pos_loaded = U32RoBuf(q_pos_addr).data[0];
+    uint my_q_pos = active_tok ? (pc.pos_offset + (has_q_pos ? q_pos_loaded : p)) : 0u;
+
+    bool has_doc_span = active_tok && (pc.doc_span_ptr != uint64_t(0));
+    uint64_t doc_span_addr = has_doc_span ? (pc.doc_span_ptr + uint64_t(p) * uint64_t(8)) : pc.q_ptr;
+    uvec2 doc_sp = Uvec2RoBuf(doc_span_addr).data[0];
+    if (has_doc_span) {
+        my_t_start = doc_sp.x;
+        my_t_end = min(kv_len, doc_sp.y);
+        if (pc.mask_type == 0u || pc.mask_type == 2u) {
+            my_q_pos = p;
+        }
+    }
+
+    if (tid == 0u) {
+        smem_t_bounds[0] = kv_len;
+        smem_t_bounds[1] = 0u;
+    }
+    barrier();
+
+    if (active_tok && lane == 0u) {
+        uint upper = (pc.mask_type == 1u) ? my_t_end : min(my_t_end, my_q_pos + 1u);
+        atomicMin(smem_t_bounds[0], my_t_start);
+        atomicMax(smem_t_bounds[1], upper);
+    }
+    barrier();
+
+    uint wg_t_start = smem_t_bounds[0];
+    uint wg_t_end = min(kv_len, smem_t_bounds[1]);
+
+    float q_reg[16];
+    float o_reg[16];
+    for (uint i = 0u; i < 16u; ++i) {
+        q_reg[i] = 0.0;
+        o_reg[i] = 0.0;
+    }
+    if (active_tok) {
+        uint64_t q_byte_off = (uint64_t(p) * uint64_t(pc.H_q) + uint64_t(h)) * uint64_t(head_dim) * uint64_t(4);
+        F32RoBuf q_head = F32RoBuf(pc.q_ptr + q_byte_off);
+        for (uint i = 0u; i < d_iters; ++i) {
+            uint d = lane + (i << 5u);
+            if (d < head_dim) {
+                q_reg[i] = q_head.data[d];
+            }
+        }
+    }
+
+    float m_i = -1e38;
+    float l_i = 0.0;
+    bool kv_is_f16 = (pc.flags & 32u) != 0u;
+    uint64_t kv_elem_bytes = kv_is_f16 ? uint64_t(2) : uint64_t(4);
+    uint64_t kv_head_bytes = uint64_t(kv_h) * uint64_t(pc.kv_stride) * uint64_t(head_dim) * kv_elem_bytes;
+    F32RoBuf k_head = F32RoBuf(pc.k_hm_ptr + kv_head_bytes);
+    U16RoBuf k_head_f16 = U16RoBuf(pc.k_hm_ptr + kv_head_bytes);
+    bool has_blocked = (pc.kv_blocked_ptr != uint64_t(0));
+    bool use_warp32_4way = (gl_SubgroupSize == 32u);
+
+    for (uint t0 = wg_t_start; t0 < wg_t_end; t0 += BC) {
+        uint bc_act = min(BC, wg_t_end - t0);
+        uint64_t k_tile_addr = pc.k_hm_ptr + kv_head_bytes + uint64_t(t0) * uint64_t(head_dim) * kv_elem_bytes;
+        load_kv_to_tile(k_tile_addr, bc_act, head_dim, kv_is_f16, use_vec4, tid);
+        barrier();
+
+        float scores[16];
+        float tile_max = -1e38;
+        uint j = 0u;
+        for (; j + 3u < bc_act; j += 4u) {
+            float dp0 = 0.0;
+            float dp1 = 0.0;
+            float dp2 = 0.0;
+            float dp3 = 0.0;
+            if (active_tok) {
+                uint row0 = j * head_dim;
+                uint row1 = row0 + head_dim;
+                uint row2 = row1 + head_dim;
+                uint row3 = row2 + head_dim;
+                if (head_dim == 128u) {
+                    float q0 = q_reg[0], q1 = q_reg[1], q2 = q_reg[2], q3 = q_reg[3];
+                    dp0 = q0 * tile_kv[row0 + lane]
+                        + q1 * tile_kv[row0 + lane + 32u]
+                        + q2 * tile_kv[row0 + lane + 64u]
+                        + q3 * tile_kv[row0 + lane + 96u];
+                    dp1 = q0 * tile_kv[row1 + lane]
+                        + q1 * tile_kv[row1 + lane + 32u]
+                        + q2 * tile_kv[row1 + lane + 64u]
+                        + q3 * tile_kv[row1 + lane + 96u];
+                    dp2 = q0 * tile_kv[row2 + lane]
+                        + q1 * tile_kv[row2 + lane + 32u]
+                        + q2 * tile_kv[row2 + lane + 64u]
+                        + q3 * tile_kv[row2 + lane + 96u];
+                    dp3 = q0 * tile_kv[row3 + lane]
+                        + q1 * tile_kv[row3 + lane + 32u]
+                        + q2 * tile_kv[row3 + lane + 64u]
+                        + q3 * tile_kv[row3 + lane + 96u];
+                } else {
+                    for (uint i = 0u; i < d_iters; ++i) {
+                        uint d = lane + (i << 5u);
+                        if (d < head_dim) {
+                            float qv = q_reg[i];
+                            dp0 += qv * tile_kv[row0 + d];
+                            dp1 += qv * tile_kv[row1 + d];
+                            dp2 += qv * tile_kv[row2 + d];
+                            dp3 += qv * tile_kv[row3 + d];
+                        }
+                    }
+                }
+            }
+
+            float s0, s1, s2, s3;
+            if (use_warp32_4way) {
+                uint l0 = lane & 1u;
+                float x01 = subgroupShuffleXor((l0 == 0u) ? dp1 : dp0, 1u);
+                float a01 = ((l0 == 0u) ? dp0 : dp1) + x01;
+                float x23 = subgroupShuffleXor((l0 == 0u) ? dp3 : dp2, 1u);
+                float a23 = ((l0 == 0u) ? dp2 : dp3) + x23;
+                uint l1 = lane & 2u;
+                float y = subgroupShuffleXor((l1 == 0u) ? a23 : a01, 2u);
+                float sum4 = ((l1 == 0u) ? a01 : a23) + y;
+                sum4 += subgroupShuffleXor(sum4, 4u);
+                sum4 += subgroupShuffleXor(sum4, 8u);
+                sum4 += subgroupShuffleXor(sum4, 16u);
+                uint b4 = lane & ~3u;
+                s0 = subgroupShuffle(sum4, b4 + 0u) * pc.scale;
+                s1 = subgroupShuffle(sum4, b4 + 1u) * pc.scale;
+                s2 = subgroupShuffle(sum4, b4 + 2u) * pc.scale;
+                s3 = subgroupShuffle(sum4, b4 + 3u) * pc.scale;
+            } else {
+                s0 = warp32_sum_smem(dp0, warp_id, lane) * pc.scale;
+                s1 = warp32_sum_smem(dp1, warp_id, lane) * pc.scale;
+                s2 = warp32_sum_smem(dp2, warp_id, lane) * pc.scale;
+                s3 = warp32_sum_smem(dp3, warp_id, lane) * pc.scale;
+            }
+
+            uint t_b = t0 + j;
+            bool ok0 = active_tok && (t_b + 0u >= my_t_start) && (t_b + 0u < my_t_end)
+                && is_pos_allowed(my_q_pos, t_b + 0u, pc.mask_type, has_blocked);
+            bool ok1 = active_tok && (t_b + 1u >= my_t_start) && (t_b + 1u < my_t_end)
+                && is_pos_allowed(my_q_pos, t_b + 1u, pc.mask_type, has_blocked);
+            bool ok2 = active_tok && (t_b + 2u >= my_t_start) && (t_b + 2u < my_t_end)
+                && is_pos_allowed(my_q_pos, t_b + 2u, pc.mask_type, has_blocked);
+            bool ok3 = active_tok && (t_b + 3u >= my_t_start) && (t_b + 3u < my_t_end)
+                && is_pos_allowed(my_q_pos, t_b + 3u, pc.mask_type, has_blocked);
+            scores[j + 0u] = ok0 ? s0 : -1e38;
+            scores[j + 1u] = ok1 ? s1 : -1e38;
+            scores[j + 2u] = ok2 ? s2 : -1e38;
+            scores[j + 3u] = ok3 ? s3 : -1e38;
+            if (ok0) tile_max = max(tile_max, s0);
+            if (ok1) tile_max = max(tile_max, s1);
+            if (ok2) tile_max = max(tile_max, s2);
+            if (ok3) tile_max = max(tile_max, s3);
+        }
+        for (; j < bc_act; ++j) {
+            uint t = t0 + j;
+            float dot_part = 0.0;
+            if (active_tok) {
+                for (uint i = 0u; i < d_iters; ++i) {
+                    uint d = lane + (i << 5u);
+                    if (d < head_dim) {
+                        dot_part += q_reg[i] * tile_kv[j * head_dim + d];
+                    }
+                }
+            }
+            float s = (use_warp32_4way ? subgroupAdd(dot_part) : warp32_sum_smem(dot_part, warp_id, lane)) * pc.scale;
+            bool ok = active_tok && (t >= my_t_start) && (t < my_t_end)
+                && is_pos_allowed(my_q_pos, t, pc.mask_type, has_blocked);
+            if (ok) {
+                scores[j] = s;
+                tile_max = max(tile_max, s);
+            } else {
+                scores[j] = -1e38;
+            }
+        }
+        barrier();
+
+        uint64_t v_tile_addr = pc.v_hm_ptr + kv_head_bytes + uint64_t(t0) * uint64_t(head_dim) * kv_elem_bytes;
+        load_kv_to_tile(v_tile_addr, bc_act, head_dim, kv_is_f16, use_vec4, tid);
+        barrier();
+
+        if (active_tok && tile_max > -1e30) {
+            float m_new = max(m_i, tile_max);
+            float rescale = (l_i > 0.0) ? exp(m_i - m_new) : 0.0;
+            l_i *= rescale;
+            if (head_dim == 128u) {
+                o_reg[0] *= rescale;
+                o_reg[1] *= rescale;
+                o_reg[2] *= rescale;
+                o_reg[3] *= rescale;
+                for (uint jv = 0u; jv < bc_act; ++jv) {
+                    float sj = scores[jv];
+                    if (sj > -1e30) {
+                        float pv = exp(sj - m_new);
+                        l_i += pv;
+                        uint v_row = jv * 128u + lane;
+                        o_reg[0] += pv * tile_kv[v_row];
+                        o_reg[1] += pv * tile_kv[v_row + 32u];
+                        o_reg[2] += pv * tile_kv[v_row + 64u];
+                        o_reg[3] += pv * tile_kv[v_row + 96u];
+                    }
+                }
+            } else {
+                for (uint i = 0u; i < d_iters; ++i) {
+                    o_reg[i] *= rescale;
+                }
+                for (uint jv = 0u; jv < bc_act; ++jv) {
+                    float sj = scores[jv];
+                    if (sj > -1e30) {
+                        float pv = exp(sj - m_new);
+                        l_i += pv;
+                        for (uint i = 0u; i < d_iters; ++i) {
+                            uint d = lane + (i << 5u);
+                            if (d < head_dim) {
+                                o_reg[i] += pv * tile_kv[jv * head_dim + d];
+                            }
+                        }
+                    }
+                }
+            }
+            m_i = m_new;
+        }
+        barrier();
+    }
+
+    float inv_l = (l_i > 0.0) ? (1.0 / l_i) : 0.0;
+    if (active_tok) {
+        bool write_f16 = (pc.flags & 16u) != 0u;
+        bool write_f32 = (pc.flags & 1u) != 0u || ((pc.flags & 19u) == 0u);
+        bool write_q8 = (pc.flags & 2u) != 0u && ((head_dim & 31u) == 0u) && (gl_SubgroupSize == 32u);
+        bool apply_fwht_128 = (pc.flags & 128u) != 0u && ((head_dim & 127u) == 0u) && (gl_SubgroupSize == 32u);
+        uint64_t out_byte_off = (uint64_t(p) * uint64_t(pc.H_q) + uint64_t(h)) * uint64_t(head_dim) * uint64_t(4);
+        F32WoBuf out_head = F32WoBuf(pc.out_ptr + out_byte_off);
+        uint64_t out_f16_off = (uint64_t(p) * uint64_t(pc.H_q) + uint64_t(h)) * uint64_t(head_dim) * uint64_t(2);
+        U32WoBuf out_f16_u32 = U32WoBuf(pc.out_ptr + out_f16_off);
+        U16WoBuf out_f16_u16 = U16WoBuf(pc.out_ptr + out_f16_off);
+        uint n_q8_blocks = (pc.H_q * head_dim) >> 5u;
+        uint hd_blocks = head_dim >> 5u;
+
+        if (apply_fwht_128) {
+            for (uint g_base = 0u; g_base < d_iters; g_base += 4u) {
+                float ov[4];
+                for (uint s = 0u; s < 4u; ++s) {
+                    ov[s] = o_reg[g_base + s] * inv_l;
+                }
+                for (uint stage = 1u; stage < 4u; stage <<= 1u) {
+                    for (uint s = 0u; s < 4u; ++s) {
+                        if ((s & stage) == 0u) {
+                            float a = ov[s];
+                            float b = ov[s + stage];
+                            ov[s] = a + b;
+                            ov[s + stage] = a - b;
+                        }
+                    }
+                }
+                for (uint m = 1u; m < 32u; m <<= 1u) {
+                    bool low = (lane & m) == 0u;
+                    for (uint s = 0u; s < 4u; ++s) {
+                        float partner = subgroupShuffleXor(ov[s], m);
+                        ov[s] = low ? (ov[s] + partner) : (partner - ov[s]);
+                    }
+                }
+                for (uint s = 0u; s < 4u; ++s) {
+                    float v = ov[s] * 0.08838834764831844;
+                    uint i = g_base + s;
+                    uint d = lane + (i << 5u);
+                    if (write_f32) {
+                        out_head.data[d] = v;
+                    }
+                    if (write_f16 && !write_f32) {
+                        float v_c = clamp(v, -65504.0, 65504.0);
+                        float v_pair = subgroupShuffleXor(v_c, 1u);
+                        if ((lane & 1u) == 0u) {
+                            out_f16_u32.data[d >> 1u] = packHalf2x16(vec2(v_c, v_pair));
+                        }
+                    }
+                    if (write_q8) {
+                        float amax = subgroupMax(abs(v));
+                        float dq = amax / 127.0;
+                        float id = (amax > 0.0) ? (127.0 / amax) : 0.0;
+                        int qv = clamp(int(round_away_zero(v * id)), -127, 127);
+                        int sv = subgroupAdd(qv);
+                        uint qb = uint(qv & 0xFF);
+                        uint base_lane = lane & ~3u;
+                        uint q0 = subgroupShuffle(qb, base_lane + 0u);
+                        uint q1 = subgroupShuffle(qb, base_lane + 1u);
+                        uint q2 = subgroupShuffle(qb, base_lane + 2u);
+                        uint q3 = subgroupShuffle(qb, base_lane + 3u);
+                        uint b_idx = h * hd_blocks + i;
+                        U32WoBuf out_q8 = U32WoBuf(pc.out_q8_ptr + (uint64_t(p) * uint64_t(n_q8_blocks) + uint64_t(b_idx)) * uint64_t(40));
+                        if ((lane & 3u) == 0u) {
+                            out_q8.data[lane >> 2u] = q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
+                        }
+                        if (lane == 0u) {
+                            out_q8.data[8] = floatBitsToUint(dq);
+                            out_q8.data[9] = uint(sv);
+                        }
+                    }
+                }
+            }
+        } else {
+        for (uint i = 0u; i < d_iters; ++i) {
+            uint d = lane + (i << 5u);
+            float ov = (d < head_dim) ? (o_reg[i] * inv_l) : 0.0;
+            if (write_f32 && d < head_dim) {
+                out_head.data[d] = ov;
+            }
+            if (write_f16 && !write_f32) {
+                if (gl_SubgroupSize == 32u && (head_dim & 1u) == 0u) {
+                    float ov_c = clamp(ov, -65504.0, 65504.0);
+                    float ov_pair = subgroupShuffleXor(ov_c, 1u);
+                    if ((lane & 1u) == 0u && (d + 1u) < head_dim) {
+                        out_f16_u32.data[d >> 1u] = packHalf2x16(vec2(ov_c, ov_pair));
+                    }
+                } else if (d < head_dim) {
+                    out_f16_u16.data[d] = uint16_t(packHalf2x16(vec2(clamp(ov, -65504.0, 65504.0), 0.0)) & 0xFFFFu);
+                }
+            }
+            if (write_q8) {
+                float amax = subgroupMax(abs(ov));
+                float dq = amax / 127.0;
+                float id = (amax > 0.0) ? (127.0 / amax) : 0.0;
+                int qv = clamp(int(round_away_zero(ov * id)), -127, 127);
+                int sv = subgroupAdd(qv);
+
+                uint qb = uint(qv & 0xFF);
+                uint base_lane = lane & ~3u;
+                uint q0 = subgroupShuffle(qb, base_lane + 0u);
+                uint q1 = subgroupShuffle(qb, base_lane + 1u);
+                uint q2 = subgroupShuffle(qb, base_lane + 2u);
+                uint q3 = subgroupShuffle(qb, base_lane + 3u);
+
+                uint b_idx = h * hd_blocks + i;
+                U32WoBuf out_q8 = U32WoBuf(pc.out_q8_ptr + (uint64_t(p) * uint64_t(n_q8_blocks) + uint64_t(b_idx)) * uint64_t(40));
+                if ((lane & 3u) == 0u) {
+                    out_q8.data[lane >> 2u] = q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
+                }
+                if (lane == 0u) {
+                    out_q8.data[8] = floatBitsToUint(dq);
+                    out_q8.data[9] = uint(sv);
+                }
+            }
+        }
+        }
+    }
+
+    if (pc.attn_weights_ptr != uint64_t(0)) {
+        bool emit_w = active_tok && (p + 1u == pc.M);
+        F32WoBuf w_out = F32WoBuf(pc.attn_weights_ptr + uint64_t(h) * uint64_t(kv_len) * uint64_t(4));
+        for (uint t = 0u; t < kv_len; ++t) {
+            bool allow_t = emit_w && (l_i > 0.0) && (t >= my_t_start) && (t < my_t_end)
+                && is_pos_allowed(my_q_pos, t, pc.mask_type, has_blocked);
+            float dot_part = 0.0;
+            if (allow_t) {
+                for (uint i = 0u; i < d_iters; ++i) {
+                    uint d = lane + (i << 5u);
+                    if (d < head_dim) {
+                        float kv = kv_is_f16
+                            ? unpackHalf2x16(uint(k_head_f16.data[t * head_dim + d])).x
+                            : k_head.data[t * head_dim + d];
+                        dot_part += q_reg[i] * kv;
+                    }
+                }
+            }
+            float s = (use_warp32_4way ? subgroupAdd(dot_part) : warp32_sum_smem(dot_part, warp_id, lane)) * pc.scale;
+            if (emit_w && lane == 0u) {
+                w_out.data[t] = allow_t ? (exp(s - m_i) * inv_l) : 0.0;
+            }
+        }
+    }
+}

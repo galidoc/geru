@@ -1,0 +1,913 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#ifdef SHADER_CLOCK_PROFILE
+#extension GL_ARB_shader_clock : require
+#extension GL_EXT_shader_atomic_int64 : require
+#endif
+
+// Hardware Tensor Core (`VK_KHR_cooperative_matrix` 16x16x16 F16->F32) GQA FlashAttention-2.
+// Targets M >= 16 on Causal (mask_type=0) & Bidirectional (mask_type=1) with head_dim % 16 == 0.
+// - Vectorized `STS.128` (`shared uvec4`) SMEM writes for `tile_kv`, `smem_q`, and `smem_p`.
+// - `smem_p` aliased directly onto `smem_s` (0 extra SMEM bytes for P).
+// - 4-warp GQA-unified partitioning (`WARPS_PER_WG=4` for `d<=128`): shares single `K`/`V` tile load
+//   across all 4 GQA heads on Qwen3-4B (`GQA=4`) or `(kv_h, q_pair)` 32 query tokens on Harrier (`GQA=2`)
+//   within ~18.5 KiB static SMEM (`2 WGs/SM` on consumer GPUs).
+#ifndef D_MAX
+#define D_MAX 128u
+#endif
+#ifndef BC
+#define BC 32u
+#endif
+#ifndef WARPS_PER_WG
+#define WARPS_PER_WG 4u
+#endif
+#ifndef KEEP_Q_IN_REGS
+#define KEEP_Q_IN_REGS 1
+#endif
+
+#define BR 16u
+#define LOCAL_SIZE_X (WARPS_PER_WG * 32u)
+#define D_CHUNKS (D_MAX / 16u)
+#define KV_STRIDE_U4 ((D_MAX / 8u) + 1u)
+#define S_STRIDE_U4 10u
+#define P_STRIDE_U4 ((BC / 8u) + 1u)
+
+layout(local_size_x = LOCAL_SIZE_X, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Uvec4RoBuf {
+    uvec4 data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Vec4RoBuf {
+    vec4 data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer U32RoBuf {
+    uint data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Uvec2RoBuf {
+    uvec2 data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer F32WoBuf {
+    float data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer U32WoBuf {
+    uint data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 16) writeonly buffer Uvec4WoBuf {
+    uvec4 data[];
+};
+#ifdef SHADER_CLOCK_PROFILE
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer U64Buf {
+    uint64_t data[];
+};
+#endif
+
+layout(push_constant) uniform PC {
+    uint64_t q_ptr;
+    uint64_t k_hm_ptr;
+    uint64_t v_hm_ptr;
+    uint64_t out_ptr;
+    uint64_t q_pos_ptr;
+    uint64_t kv_blocked_ptr;
+    uint64_t doc_span_ptr;
+    uint64_t attn_weights_ptr;
+    uint64_t out_q8_ptr;
+    uint M;
+    uint kv_len;
+    uint kv_stride;
+    uint H_q;
+    uint H_kv;
+    uint head_dim;
+    uint pos_offset;
+    uint mask_type; // 0=Causal, 1=Bidirectional
+    float scale;
+    uint flags;     // bit0=write_f32, bit4=write_f16, bit5=kv_is_f16, bit6=write_i8_g128, bit7=apply_fwht_128
+#ifdef SHADER_CLOCK_PROFILE
+    uint64_t clock_prof_ptr;
+#endif
+} pc;
+
+float round_away_zero(float v) {
+    return (v >= 0.0) ? floor(v + 0.5) : -floor(-v + 0.5);
+}
+
+void fwht_128_coopmat_vals(inout float vals[8], uint c_col) {
+    [[unroll]] for (uint stage = 1u; stage < 8u; stage <<= 1u) {
+        [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+            if ((i & stage) == 0u) {
+                float a = vals[i];
+                float b = vals[i + stage];
+                vals[i] = a + b;
+                vals[i + stage] = a - b;
+            }
+        }
+    }
+    [[unroll]] for (uint m = 1u; m < 16u; m <<= 1u) {
+        bool low = (c_col & m) == 0u;
+        [[unroll]] for (uint dl = 0u; dl < 8u; ++dl) {
+            float p = subgroupShuffleXor(vals[dl], m);
+            vals[dl] = low ? (vals[dl] + p) : (p - vals[dl]);
+        }
+    }
+    [[unroll]] for (uint dl = 0u; dl < 8u; ++dl) {
+        vals[dl] *= 0.08838834764831844;
+    }
+}
+
+shared uvec4 tile_kv[BC * KV_STRIDE_U4];
+shared uvec4 smem_s[WARPS_PER_WG * BR * S_STRIDE_U4];
+shared uvec4 smem_warp_bounds[WARPS_PER_WG];
+#if !KEEP_Q_IN_REGS
+shared uvec4 smem_q[WARPS_PER_WG * BR * KV_STRIDE_U4];
+#endif
+
+void load_kv_tile(
+    uint64_t base_head_ptr,
+    uint t0,
+    uint bc_act,
+    uint head_dim,
+    bool kv_is_f16,
+    uint tid
+) {
+    uint u4_per_row = head_dim >> 3u; // head_dim % 16 == 0 => head_dim % 8 == 0
+    uint total_u4 = BC * u4_per_row;
+    for (uint idx = tid; idx < total_u4; idx += LOCAL_SIZE_X) {
+        uint j = idx / u4_per_row;
+        uint d8 = idx % u4_per_row;
+        uvec4 packed_kv = uvec4(0u);
+        if (j < bc_act) {
+            uint t = t0 + j;
+            if (kv_is_f16) {
+                uint64_t addr = base_head_ptr + (uint64_t(t) * uint64_t(head_dim) + uint64_t(d8 << 3u)) * uint64_t(2);
+                packed_kv = Uvec4RoBuf(addr).data[0];
+            } else {
+                uint64_t addr = base_head_ptr + (uint64_t(t) * uint64_t(head_dim) + uint64_t(d8 << 3u)) * uint64_t(4);
+                Vec4RoBuf fb = Vec4RoBuf(addr);
+                vec4 f0 = clamp(fb.data[0], -65504.0, 65504.0);
+                vec4 f1 = clamp(fb.data[1], -65504.0, 65504.0);
+                packed_kv = uvec4(
+                    packHalf2x16(f0.xy),
+                    packHalf2x16(f0.zw),
+                    packHalf2x16(f1.xy),
+                    packHalf2x16(f1.zw)
+                );
+            }
+        }
+        tile_kv[j * KV_STRIDE_U4 + d8] = packed_kv;
+    }
+}
+
+#ifdef SHADER_CLOCK_PROFILE
+void load_kv_tile_prof(
+    uint64_t base_head_ptr,
+    uint t0,
+    uint bc_act,
+    uint head_dim,
+    bool kv_is_f16,
+    uint tid,
+    bool is_clk_lane,
+    inout uint64_t clk_gmem_wait,
+    inout uint64_t clk_smem_rw
+) {
+    uint u4_per_row = head_dim >> 3u;
+    uint total_u4 = BC * u4_per_row;
+    for (uint idx = tid; idx < total_u4; idx += LOCAL_SIZE_X) {
+        uint64_t t_g0 = is_clk_lane ? clockARB() : uint64_t(0);
+        uint j = idx / u4_per_row;
+        uint d8 = idx % u4_per_row;
+        uvec4 packed_kv = uvec4(0u);
+        if (j < bc_act) {
+            uint t = t0 + j;
+            if (kv_is_f16) {
+                uint64_t addr = base_head_ptr + (uint64_t(t) * uint64_t(head_dim) + uint64_t(d8 << 3u)) * uint64_t(2);
+                packed_kv = Uvec4RoBuf(addr).data[0];
+            } else {
+                uint64_t addr = base_head_ptr + (uint64_t(t) * uint64_t(head_dim) + uint64_t(d8 << 3u)) * uint64_t(4);
+                Vec4RoBuf fb = Vec4RoBuf(addr);
+                vec4 f0 = clamp(fb.data[0], -65504.0, 65504.0);
+                vec4 f1 = clamp(fb.data[1], -65504.0, 65504.0);
+                packed_kv = uvec4(
+                    packHalf2x16(f0.xy),
+                    packHalf2x16(f0.zw),
+                    packHalf2x16(f1.xy),
+                    packHalf2x16(f1.zw)
+                );
+            }
+        }
+        uint64_t t_g1 = t_g0;
+        uint kv_sink = packed_kv.x ^ packed_kv.y ^ packed_kv.z ^ packed_kv.w;
+        if (is_clk_lane && (kv_sink & (pc.flags >> 31u)) == 0u) {
+            t_g1 = clockARB();
+            clk_gmem_wait += (t_g1 - t_g0);
+        }
+        tile_kv[j * KV_STRIDE_U4 + d8] = packed_kv;
+        if (is_clk_lane) {
+            clk_smem_rw += (clockARB() - t_g1);
+        }
+    }
+}
+#endif
+
+void main() {
+    uint g_idx = gl_WorkGroupID.x;
+    uint q_blk = gl_WorkGroupID.y;
+
+    uint gqa_ratio = max(1u, pc.H_q / max(1u, pc.H_kv));
+    uint q_pairs = (gqa_ratio < WARPS_PER_WG) ? (WARPS_PER_WG / gqa_ratio) : 1u;
+    uint head_groups = (gqa_ratio + WARPS_PER_WG - 1u) / WARPS_PER_WG;
+    uint kv_h = g_idx / head_groups;
+    uint h_group = g_idx % head_groups;
+    uint m_wg_base = q_blk * (q_pairs * BR);
+    if (m_wg_base >= pc.M || kv_h >= pc.H_kv) {
+        return;
+    }
+
+    uint tid = gl_LocalInvocationID.x;
+    uint warp_id = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+
+    uint q_pair = (q_pairs > 1u) ? (warp_id / gqa_ratio) : 0u;
+    uint h_in_kv = (q_pairs > 1u) ? (warp_id % gqa_ratio) : (h_group * WARPS_PER_WG + warp_id);
+    uint m_base = m_wg_base + q_pair * BR;
+    uint h = kv_h * gqa_ratio + h_in_kv;
+    bool active_head = (warp_id < WARPS_PER_WG)
+        && (m_base < pc.M)
+        && (q_pair < q_pairs)
+        && (h_in_kv < gqa_ratio)
+        && (h < pc.H_q);
+
+    uint head_dim = pc.head_dim;
+    uint kv_len = pc.kv_len;
+    uint d_chunks = head_dim >> 4u;
+    bool kv_is_f16 = (pc.flags & 32u) != 0u;
+    uint64_t kv_elem_bytes = kv_is_f16 ? uint64_t(2) : uint64_t(4);
+    uint64_t kv_head_bytes = uint64_t(kv_h) * uint64_t(pc.kv_stride) * uint64_t(head_dim) * kv_elem_bytes;
+    uint64_t k_head_addr = pc.k_hm_ptr + kv_head_bytes;
+    uint64_t v_head_addr = pc.v_hm_ptr + kv_head_bytes;
+
+    // 2 lanes per row (`r_soft = 0..15`) across softmax; 16 cols per lane (`c_half = 0 or 1`)
+    uint r_soft = lane >> 1u;
+    uint c_half = lane & 1u;
+    uint p_row = m_base + r_soft;
+    bool row_tok_ok = (warp_id < WARPS_PER_WG) && (q_pair < q_pairs) && (p_row < pc.M);
+
+    uint my_t_start = 0u;
+    uint my_t_end = kv_len;
+    uint my_q_pos = row_tok_ok
+        ? ((pc.q_pos_ptr != uint64_t(0))
+            ? (pc.pos_offset + U32RoBuf(pc.q_pos_ptr).data[p_row])
+            : (pc.pos_offset + p_row))
+        : 0u;
+    if (row_tok_ok && pc.doc_span_ptr != uint64_t(0)) {
+        uvec2 sp = Uvec2RoBuf(pc.doc_span_ptr).data[p_row];
+        my_t_start = sp.x;
+        my_t_end = min(kv_len, sp.y);
+        if (pc.mask_type == 0u) {
+            my_q_pos = p_row;
+        }
+    }
+    uint my_upper = row_tok_ok
+        ? ((pc.mask_type == 1u) ? my_t_end : min(my_t_end, my_q_pos + 1u))
+        : 0u;
+    uint my_lower = row_tok_ok ? my_t_start : kv_len;
+
+    if (warp_id < WARPS_PER_WG) {
+        uint min_start = subgroupMin(my_lower);
+        uint max_end = subgroupMax(my_upper);
+        if (lane == 0u) {
+            smem_warp_bounds[warp_id] = uvec4(min_start, min(kv_len, max_end), 0u, 0u);
+        }
+    }
+
+#ifdef SHADER_CLOCK_PROFILE
+    bool is_clk_lane = (warp_id == 0u && lane == 0u && pc.clock_prof_ptr != uint64_t(0));
+    uint64_t clk_gmem_wait = uint64_t(0);
+    uint64_t clk_smem_rw = uint64_t(0);
+    uint64_t clk_dequant_alu = uint64_t(0);
+    uint64_t clk_mma_math = uint64_t(0);
+    uint64_t clk_barrier_epilogue = uint64_t(0);
+#endif
+
+#if KEEP_Q_IN_REGS
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> fragQ[D_CHUNKS];
+    uint hd8 = head_dim >> 3u;
+    uint total_u4_q = BR * hd8;
+    // Phase 0: warps 0..1 load Q into tile_kv (32 rows max -> 0 extra SMEM)
+    if (warp_id < 2u && active_head) {
+        uint q_u4_base = warp_id * (BR * KV_STRIDE_U4);
+        for (uint idx = lane; idx < total_u4_q; idx += 32u) {
+#ifdef SHADER_CLOCK_PROFILE
+            uint64_t t_q0 = is_clk_lane ? clockARB() : uint64_t(0);
+#endif
+            uint r = idx / hd8;
+            uint d8 = idx % hd8;
+            uint gm = m_base + r;
+            uvec4 q_packed = uvec4(0u);
+            if (gm < pc.M) {
+                uint64_t q_addr = pc.q_ptr + (uint64_t(gm) * uint64_t(pc.H_q) + uint64_t(h)) * uint64_t(head_dim) * uint64_t(4);
+                Vec4RoBuf qb = Vec4RoBuf(q_addr);
+                vec4 f0 = clamp(qb.data[d8 * 2u + 0u], -65504.0, 65504.0);
+                vec4 f1 = clamp(qb.data[d8 * 2u + 1u], -65504.0, 65504.0);
+                q_packed = uvec4(
+                    packHalf2x16(f0.xy),
+                    packHalf2x16(f0.zw),
+                    packHalf2x16(f1.xy),
+                    packHalf2x16(f1.zw)
+                );
+            }
+#ifdef SHADER_CLOCK_PROFILE
+            uint64_t t_q1 = t_q0;
+            uint q_sink = q_packed.x ^ q_packed.y ^ q_packed.z ^ q_packed.w;
+            if (is_clk_lane && (q_sink & (pc.flags >> 31u)) == 0u) {
+                t_q1 = clockARB();
+                clk_gmem_wait += (t_q1 - t_q0);
+            }
+#endif
+            tile_kv[q_u4_base + r * KV_STRIDE_U4 + d8] = q_packed;
+#ifdef SHADER_CLOCK_PROFILE
+            if (is_clk_lane) {
+                clk_smem_rw += (clockARB() - t_q1);
+            }
+#endif
+        }
+#ifdef SHADER_CLOCK_PROFILE
+        uint64_t t_qs0 = is_clk_lane ? clockARB() : uint64_t(0);
+#endif
+        subgroupBarrier();
+        [[unroll]] for (uint dc = 0u; dc < D_CHUNKS; ++dc) {
+            if (dc < d_chunks) {
+                coopMatLoad(fragQ[dc], tile_kv, q_u4_base + dc * 2u, KV_STRIDE_U4, gl_CooperativeMatrixLayoutRowMajor);
+            }
+        }
+#ifdef SHADER_CLOCK_PROFILE
+        if (is_clk_lane) {
+            clk_smem_rw += (clockARB() - t_qs0);
+        }
+#endif
+    }
+#ifdef SHADER_CLOCK_PROFILE
+    uint64_t t_qb0 = is_clk_lane ? clockARB() : uint64_t(0);
+#endif
+    barrier();
+#ifdef SHADER_CLOCK_PROFILE
+    if (is_clk_lane) {
+        clk_barrier_epilogue += (clockARB() - t_qb0);
+    }
+#endif
+
+    if (WARPS_PER_WG > 2u) {
+        if (warp_id >= 2u && warp_id < WARPS_PER_WG && active_head) {
+            uint q_u4_base = (warp_id - 2u) * (BR * KV_STRIDE_U4);
+            for (uint idx = lane; idx < total_u4_q; idx += 32u) {
+                uint r = idx / hd8;
+                uint d8 = idx % hd8;
+                uint gm = m_base + r;
+                uvec4 q_packed = uvec4(0u);
+                if (gm < pc.M) {
+                    uint64_t q_addr = pc.q_ptr + (uint64_t(gm) * uint64_t(pc.H_q) + uint64_t(h)) * uint64_t(head_dim) * uint64_t(4);
+                    Vec4RoBuf qb = Vec4RoBuf(q_addr);
+                    vec4 f0 = clamp(qb.data[d8 * 2u + 0u], -65504.0, 65504.0);
+                    vec4 f1 = clamp(qb.data[d8 * 2u + 1u], -65504.0, 65504.0);
+                    q_packed = uvec4(
+                        packHalf2x16(f0.xy),
+                        packHalf2x16(f0.zw),
+                        packHalf2x16(f1.xy),
+                        packHalf2x16(f1.zw)
+                    );
+                }
+                tile_kv[q_u4_base + r * KV_STRIDE_U4 + d8] = q_packed;
+            }
+            subgroupBarrier();
+            [[unroll]] for (uint dc = 0u; dc < D_CHUNKS; ++dc) {
+                if (dc < d_chunks) {
+                    coopMatLoad(fragQ[dc], tile_kv, q_u4_base + dc * 2u, KV_STRIDE_U4, gl_CooperativeMatrixLayoutRowMajor);
+                }
+            }
+        }
+#ifdef SHADER_CLOCK_PROFILE
+        uint64_t t_qb1 = is_clk_lane ? clockARB() : uint64_t(0);
+#endif
+        barrier();
+#ifdef SHADER_CLOCK_PROFILE
+        if (is_clk_lane) {
+            clk_barrier_epilogue += (clockARB() - t_qb1);
+        }
+#endif
+    }
+#else
+    uint hd8 = head_dim >> 3u;
+    uint q_u4_base = warp_id * (BR * KV_STRIDE_U4);
+    if (active_head) {
+        uint total_u4_q = BR * hd8;
+        for (uint idx = lane; idx < total_u4_q; idx += 32u) {
+#ifdef SHADER_CLOCK_PROFILE
+            uint64_t t_q0 = is_clk_lane ? clockARB() : uint64_t(0);
+#endif
+            uint r = idx / hd8;
+            uint d8 = idx % hd8;
+            uint gm = m_base + r;
+            uvec4 q_packed = uvec4(0u);
+            if (gm < pc.M) {
+                uint64_t q_addr = pc.q_ptr + (uint64_t(gm) * uint64_t(pc.H_q) + uint64_t(h)) * uint64_t(head_dim) * uint64_t(4);
+                Vec4RoBuf qb = Vec4RoBuf(q_addr);
+                vec4 f0 = clamp(qb.data[d8 * 2u + 0u], -65504.0, 65504.0);
+                vec4 f1 = clamp(qb.data[d8 * 2u + 1u], -65504.0, 65504.0);
+                q_packed = uvec4(
+                    packHalf2x16(f0.xy),
+                    packHalf2x16(f0.zw),
+                    packHalf2x16(f1.xy),
+                    packHalf2x16(f1.zw)
+                );
+            }
+#ifdef SHADER_CLOCK_PROFILE
+            uint64_t t_q1 = t_q0;
+            uint q_sink = q_packed.x ^ q_packed.y ^ q_packed.z ^ q_packed.w;
+            if (is_clk_lane && (q_sink & (pc.flags >> 31u)) == 0u) {
+                t_q1 = clockARB();
+                clk_gmem_wait += (t_q1 - t_q0);
+            }
+#endif
+            smem_q[q_u4_base + r * KV_STRIDE_U4 + d8] = q_packed;
+#ifdef SHADER_CLOCK_PROFILE
+            if (is_clk_lane) {
+                clk_smem_rw += (clockARB() - t_q1);
+            }
+#endif
+        }
+        subgroupBarrier();
+    }
+#ifdef SHADER_CLOCK_PROFILE
+    uint64_t t_qb2 = is_clk_lane ? clockARB() : uint64_t(0);
+#endif
+    barrier();
+#ifdef SHADER_CLOCK_PROFILE
+    if (is_clk_lane) {
+        clk_barrier_epilogue += (clockARB() - t_qb2);
+    }
+#endif
+#endif
+
+    uint wg_t_start = kv_len;
+    uint wg_t_end = 0u;
+    [[unroll]] for (uint w = 0u; w < WARPS_PER_WG; ++w) {
+        uvec4 b = smem_warp_bounds[w];
+        wg_t_start = min(wg_t_start, b.x);
+        wg_t_end = max(wg_t_end, b.y);
+    }
+
+    uint warp_s_u4 = warp_id * (BR * S_STRIDE_U4);
+    uint c_col = lane & 15u;
+    uint c_u4_col = c_col >> 2u;
+    uint c_comp = c_col & 3u;
+    uint r_start = lane >> 4u;
+
+    float m_r = -1e38;
+    float l_r = 0.0;
+    float o_reg[D_CHUNKS][8];
+    [[unroll]] for (uint dc = 0u; dc < D_CHUNKS; ++dc) {
+        [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+            o_reg[dc][k] = 0.0;
+        }
+    }
+
+    for (uint t0 = wg_t_start; t0 < wg_t_end; t0 += BC) {
+        uint bc_act = min(BC, wg_t_end - t0);
+#ifdef SHADER_CLOCK_PROFILE
+        load_kv_tile_prof(k_head_addr, t0, bc_act, head_dim, kv_is_f16, tid, is_clk_lane, clk_gmem_wait, clk_smem_rw);
+        uint64_t t_bk0 = is_clk_lane ? clockARB() : uint64_t(0);
+        barrier();
+        if (is_clk_lane) {
+            clk_barrier_epilogue += (clockARB() - t_bk0);
+        }
+#else
+        load_kv_tile(k_head_addr, t0, bc_act, head_dim, kv_is_f16, tid);
+        barrier();
+#endif
+
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> fragP0;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> fragP1;
+
+        if (active_head) {
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc_s0 =
+                coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc_s1 =
+                coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+            [[unroll]] for (uint dc = 0u; dc < D_CHUNKS; ++dc) {
+                if (dc < d_chunks) {
+#ifdef SHADER_CLOCK_PROFILE
+                    uint64_t t_ksm0 = is_clk_lane ? clockARB() : uint64_t(0);
+#endif
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> fragK0;
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> fragK1;
+                    coopMatLoad(fragK0, tile_kv, 0u * 16u * KV_STRIDE_U4 + dc * 2u, KV_STRIDE_U4, gl_CooperativeMatrixLayoutColumnMajor);
+                    coopMatLoad(fragK1, tile_kv, 1u * 16u * KV_STRIDE_U4 + dc * 2u, KV_STRIDE_U4, gl_CooperativeMatrixLayoutColumnMajor);
+#if KEEP_Q_IN_REGS
+#ifdef SHADER_CLOCK_PROFILE
+                    uint64_t t_ksm1 = is_clk_lane ? clockARB() : uint64_t(0);
+                    if (is_clk_lane) {
+                        clk_smem_rw += (t_ksm1 - t_ksm0);
+                    }
+#endif
+                    acc_s0 = coopMatMulAdd(fragQ[dc], fragK0, acc_s0);
+                    acc_s1 = coopMatMulAdd(fragQ[dc], fragK1, acc_s1);
+#else
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> fragQ_dc;
+                    coopMatLoad(fragQ_dc, smem_q, q_u4_base + dc * 2u, KV_STRIDE_U4, gl_CooperativeMatrixLayoutRowMajor);
+#ifdef SHADER_CLOCK_PROFILE
+                    uint64_t t_ksm1 = is_clk_lane ? clockARB() : uint64_t(0);
+                    if (is_clk_lane) {
+                        clk_smem_rw += (t_ksm1 - t_ksm0);
+                    }
+#endif
+                    acc_s0 = coopMatMulAdd(fragQ_dc, fragK0, acc_s0);
+                    acc_s1 = coopMatMulAdd(fragQ_dc, fragK1, acc_s1);
+#endif
+#ifdef SHADER_CLOCK_PROFILE
+                    if (is_clk_lane) {
+                        clk_mma_math += (clockARB() - t_ksm1);
+                    }
+#endif
+                }
+            }
+
+#ifdef SHADER_CLOCK_PROFILE
+            uint64_t t_sr0 = is_clk_lane ? clockARB() : uint64_t(0);
+#endif
+            coopMatStore(acc_s0, smem_s, warp_s_u4 + 0u, S_STRIDE_U4, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(acc_s1, smem_s, warp_s_u4 + 4u, S_STRIDE_U4, gl_CooperativeMatrixLayoutRowMajor);
+            subgroupBarrier();
+
+            uint s_row_u4 = warp_s_u4 + r_soft * S_STRIDE_U4 + c_half * 4u;
+            float s_val[16];
+            [[unroll]] for (uint q4 = 0u; q4 < 4u; ++q4) {
+                uvec4 su = smem_s[s_row_u4 + q4];
+                s_val[q4 * 4u + 0u] = uintBitsToFloat(su.x);
+                s_val[q4 * 4u + 1u] = uintBitsToFloat(su.y);
+                s_val[q4 * 4u + 2u] = uintBitsToFloat(su.z);
+                s_val[q4 * 4u + 3u] = uintBitsToFloat(su.w);
+            }
+            // Wait until both lanes of every row finish reading `smem_s` before aliasing `smem_p` onto `smem_s`.
+            subgroupBarrier();
+#ifdef SHADER_CLOCK_PROFILE
+            uint64_t t_alu0 = is_clk_lane ? clockARB() : uint64_t(0);
+            if (is_clk_lane) {
+                clk_smem_rw += (t_alu0 - t_sr0);
+            }
+#endif
+
+            float local_max = -1e38;
+            uint t_base_h = t0 + c_half * 16u;
+            [[unroll]] for (uint j = 0u; j < 16u; ++j) {
+                uint t = t_base_h + j;
+                bool ok = row_tok_ok
+                    && (t < wg_t_end)
+                    && (t >= my_t_start)
+                    && (t < my_t_end)
+                    && (pc.mask_type == 1u || t <= my_q_pos);
+                float sv = ok ? (s_val[j] * pc.scale) : -1e38;
+                s_val[j] = sv;
+                if (ok) {
+                    local_max = max(local_max, sv);
+                }
+            }
+
+            float tile_max = max(local_max, subgroupShuffleXor(local_max, 1u));
+            bool row_active = row_tok_ok && (tile_max > -1e30);
+            float rescale = 1.0;
+            float local_sum = 0.0;
+            float pv[16];
+            if (row_active) {
+                float m_new = max(m_r, tile_max);
+                rescale = (l_r > 0.0) ? exp(m_r - m_new) : 0.0;
+                l_r *= rescale;
+                [[unroll]] for (uint j = 0u; j < 16u; ++j) {
+                    float sj = s_val[j];
+                    float p_val = (sj > -1e30) ? exp(sj - m_new) : 0.0;
+                    local_sum += p_val;
+                    pv[j] = p_val;
+                }
+                m_r = m_new;
+            } else {
+                [[unroll]] for (uint j = 0u; j < 16u; ++j) {
+                    pv[j] = 0.0;
+                }
+            }
+            float pair_sum = local_sum + subgroupShuffleXor(local_sum, 1u);
+            if (row_active) {
+                l_r += pair_sum;
+            }
+#ifdef SHADER_CLOCK_PROFILE
+            uint64_t t_ps0 = is_clk_lane ? clockARB() : uint64_t(0);
+            if (is_clk_lane) {
+                clk_dequant_alu += (t_ps0 - t_alu0);
+            }
+#endif
+
+            uint p_row_u4 = warp_s_u4 + r_soft * P_STRIDE_U4 + c_half * 2u;
+            smem_s[p_row_u4 + 0u] = uvec4(
+                packHalf2x16(vec2(pv[0], pv[1])),
+                packHalf2x16(vec2(pv[2], pv[3])),
+                packHalf2x16(vec2(pv[4], pv[5])),
+                packHalf2x16(vec2(pv[6], pv[7]))
+            );
+            smem_s[p_row_u4 + 1u] = uvec4(
+                packHalf2x16(vec2(pv[8], pv[9])),
+                packHalf2x16(vec2(pv[10], pv[11])),
+                packHalf2x16(vec2(pv[12], pv[13])),
+                packHalf2x16(vec2(pv[14], pv[15]))
+            );
+            subgroupBarrier();
+
+            coopMatLoad(fragP0, smem_s, warp_s_u4 + 0u, P_STRIDE_U4, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(fragP1, smem_s, warp_s_u4 + 2u, P_STRIDE_U4, gl_CooperativeMatrixLayoutRowMajor);
+#ifdef SHADER_CLOCK_PROFILE
+            uint64_t t_rs0 = is_clk_lane ? clockARB() : uint64_t(0);
+            if (is_clk_lane) {
+                clk_smem_rw += (t_rs0 - t_ps0);
+            }
+#endif
+
+            [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+                float r_sc = subgroupShuffle(rescale, (r_start + k * 2u) << 1u);
+                [[unroll]] for (uint dc = 0u; dc < D_CHUNKS; ++dc) {
+                    o_reg[dc][k] *= r_sc;
+                }
+            }
+#ifdef SHADER_CLOCK_PROFILE
+            if (is_clk_lane) {
+                clk_dequant_alu += (clockARB() - t_rs0);
+            }
+#endif
+        }
+#ifdef SHADER_CLOCK_PROFILE
+        uint64_t t_bv0 = is_clk_lane ? clockARB() : uint64_t(0);
+        barrier();
+        if (is_clk_lane) {
+            clk_barrier_epilogue += (clockARB() - t_bv0);
+        }
+        load_kv_tile_prof(v_head_addr, t0, bc_act, head_dim, kv_is_f16, tid, is_clk_lane, clk_gmem_wait, clk_smem_rw);
+        uint64_t t_bv1 = is_clk_lane ? clockARB() : uint64_t(0);
+        barrier();
+        if (is_clk_lane) {
+            clk_barrier_epilogue += (clockARB() - t_bv1);
+        }
+#else
+        barrier();
+
+        load_kv_tile(v_head_addr, t0, bc_act, head_dim, kv_is_f16, tid);
+        barrier();
+#endif
+
+        if (active_head) {
+            [[unroll]] for (uint dc = 0u; dc < D_CHUNKS; dc += 2u) {
+                if (dc + 1u < d_chunks) {
+#ifdef SHADER_CLOCK_PROFILE
+                    uint64_t t_vs0 = is_clk_lane ? clockARB() : uint64_t(0);
+#endif
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> fragV00;
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> fragV10;
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> fragV01;
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> fragV11;
+                    coopMatLoad(fragV00, tile_kv, 0u * 16u * KV_STRIDE_U4 + (dc + 0u) * 2u, KV_STRIDE_U4, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(fragV10, tile_kv, 1u * 16u * KV_STRIDE_U4 + (dc + 0u) * 2u, KV_STRIDE_U4, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(fragV01, tile_kv, 0u * 16u * KV_STRIDE_U4 + (dc + 1u) * 2u, KV_STRIDE_U4, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(fragV11, tile_kv, 1u * 16u * KV_STRIDE_U4 + (dc + 1u) * 2u, KV_STRIDE_U4, gl_CooperativeMatrixLayoutRowMajor);
+#ifdef SHADER_CLOCK_PROFILE
+                    uint64_t t_vs1 = is_clk_lane ? clockARB() : uint64_t(0);
+                    if (is_clk_lane) {
+                        clk_smem_rw += (t_vs1 - t_vs0);
+                    }
+#endif
+
+                    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> pv0 =
+                        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+                    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> pv1 =
+                        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+                    pv0 = coopMatMulAdd(fragP0, fragV00, pv0);
+                    pv0 = coopMatMulAdd(fragP1, fragV10, pv0);
+                    pv1 = coopMatMulAdd(fragP0, fragV01, pv1);
+                    pv1 = coopMatMulAdd(fragP1, fragV11, pv1);
+#ifdef SHADER_CLOCK_PROFILE
+                    uint64_t t_vm1 = is_clk_lane ? clockARB() : uint64_t(0);
+                    if (is_clk_lane) {
+                        clk_mma_math += (t_vm1 - t_vs1);
+                    }
+#endif
+
+                    coopMatStore(pv0, smem_s, warp_s_u4 + 0u, S_STRIDE_U4, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatStore(pv1, smem_s, warp_s_u4 + 4u, S_STRIDE_U4, gl_CooperativeMatrixLayoutRowMajor);
+                    subgroupBarrier();
+
+                    [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+                        uint r = r_start + k * 2u;
+                        uint base_u4 = warp_s_u4 + r * S_STRIDE_U4 + c_u4_col;
+                        o_reg[dc + 0u][k] += uintBitsToFloat(smem_s[base_u4 + 0u][c_comp]);
+                        o_reg[dc + 1u][k] += uintBitsToFloat(smem_s[base_u4 + 4u][c_comp]);
+                    }
+                    subgroupBarrier();
+#ifdef SHADER_CLOCK_PROFILE
+                    if (is_clk_lane) {
+                        clk_smem_rw += (clockARB() - t_vm1);
+                    }
+#endif
+                } else if (dc < d_chunks) {
+#ifdef SHADER_CLOCK_PROFILE
+                    uint64_t t_vs0 = is_clk_lane ? clockARB() : uint64_t(0);
+#endif
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> fragV0;
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> fragV1;
+                    coopMatLoad(fragV0, tile_kv, 0u * 16u * KV_STRIDE_U4 + dc * 2u, KV_STRIDE_U4, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(fragV1, tile_kv, 1u * 16u * KV_STRIDE_U4 + dc * 2u, KV_STRIDE_U4, gl_CooperativeMatrixLayoutRowMajor);
+#ifdef SHADER_CLOCK_PROFILE
+                    uint64_t t_vs1 = is_clk_lane ? clockARB() : uint64_t(0);
+                    if (is_clk_lane) {
+                        clk_smem_rw += (t_vs1 - t_vs0);
+                    }
+#endif
+
+                    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> pv0 =
+                        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+                    pv0 = coopMatMulAdd(fragP0, fragV0, pv0);
+                    pv0 = coopMatMulAdd(fragP1, fragV1, pv0);
+#ifdef SHADER_CLOCK_PROFILE
+                    uint64_t t_vm1 = is_clk_lane ? clockARB() : uint64_t(0);
+                    if (is_clk_lane) {
+                        clk_mma_math += (t_vm1 - t_vs1);
+                    }
+#endif
+
+                    coopMatStore(pv0, smem_s, warp_s_u4 + 0u, S_STRIDE_U4, gl_CooperativeMatrixLayoutRowMajor);
+                    subgroupBarrier();
+
+                    [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+                        uint r = r_start + k * 2u;
+                        uint base_u4 = warp_s_u4 + r * S_STRIDE_U4 + c_u4_col;
+                        o_reg[dc][k] += uintBitsToFloat(smem_s[base_u4][c_comp]);
+                    }
+                    subgroupBarrier();
+#ifdef SHADER_CLOCK_PROFILE
+                    if (is_clk_lane) {
+                        clk_smem_rw += (clockARB() - t_vm1);
+                    }
+#endif
+                }
+            }
+        }
+#ifdef SHADER_CLOCK_PROFILE
+        uint64_t t_be0 = is_clk_lane ? clockARB() : uint64_t(0);
+#endif
+        barrier();
+#ifdef SHADER_CLOCK_PROFILE
+        if (is_clk_lane) {
+            clk_barrier_epilogue += (clockARB() - t_be0);
+        }
+#endif
+    }
+
+#ifdef SHADER_CLOCK_PROFILE
+    uint64_t t_ep0 = is_clk_lane ? clockARB() : uint64_t(0);
+#endif
+    if (active_head) {
+        float inv_l = (l_r > 0.0) ? (1.0 / l_r) : 0.0;
+        bool write_i8_g128 = (pc.flags & 64u) != 0u && ((head_dim & 127u) == 0u);
+        bool write_f16 = (pc.flags & 16u) != 0u && !write_i8_g128;
+        bool write_f32 = ((pc.flags & 1u) != 0u || ((pc.flags & 81u) == 0u)) && !write_i8_g128;
+        bool apply_fwht_128 = (pc.flags & 128u) != 0u && ((head_dim & 127u) == 0u) && (gl_SubgroupSize == 32u);
+        if (write_i8_g128) {
+            uint q_dim = pc.H_q * head_dim;
+            uint n_k_groups = q_dim >> 7u;
+            uint groups_per_head = head_dim >> 7u;
+            uint64_t scales_base = pc.out_ptr + ((uint64_t(pc.M) * uint64_t(q_dim) + uint64_t(255u)) & ~uint64_t(255u));
+            uint base_l = r_start * 16u;
+            [[unroll]] for (uint g_base = 0u; g_base < D_CHUNKS; g_base += 8u) {
+                if (g_base < d_chunks) {
+                    uint g_idx = h * groups_per_head + (g_base >> 3u);
+                    [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+                        uint r = r_start + k * 2u;
+                        uint gm = m_base + r;
+                        bool gm_ok = (gm < pc.M);
+                        float inv_lk = subgroupShuffle(inv_l, r << 1u);
+                        float vals[8];
+                        [[unroll]] for (uint dl = 0u; dl < 8u; ++dl) {
+                            vals[dl] = gm_ok ? (o_reg[g_base + dl][k] * inv_lk) : 0.0;
+                        }
+                        if (apply_fwht_128) {
+                            fwht_128_coopmat_vals(vals, c_col);
+                        }
+                        float lmax = 0.0;
+                        [[unroll]] for (uint dl = 0u; dl < 8u; ++dl) {
+                            lmax = max(lmax, abs(vals[dl]));
+                        }
+                        float amax = lmax;
+                        amax = max(amax, subgroupShuffleXor(amax, 1u));
+                        amax = max(amax, subgroupShuffleXor(amax, 2u));
+                        amax = max(amax, subgroupShuffleXor(amax, 4u));
+                        amax = max(amax, subgroupShuffleXor(amax, 8u));
+                        float d = amax / 127.0;
+                        float id = (amax > 0.0) ? (127.0 / amax) : 0.0;
+                        if (gm_ok && c_col == 0u) {
+                            F32WoBuf(scales_base + (uint64_t(gm) * uint64_t(n_k_groups) + uint64_t(g_idx)) * uint64_t(4u)).data[0] = d;
+                        }
+                        uint64_t dst_row_off = (uint64_t(gm) * uint64_t(pc.H_q) + uint64_t(h)) * uint64_t(head_dim) + uint64_t(g_base * 16u);
+                        [[unroll]] for (uint dl = 0u; dl < 8u; ++dl) {
+                            int q = clamp(int(round_away_zero(vals[dl] * id)), -127, 127);
+                            uint qb = uint(q & 0xFF);
+                            uint p4 = qb
+                                | (subgroupShuffleXor(qb, 1u) << 8u)
+                                | (subgroupShuffleXor(qb, 2u) << 16u)
+                                | (subgroupShuffleXor(qb, 3u) << 24u);
+                            uvec4 u4 = uvec4(
+                                subgroupShuffle(p4, base_l + 0u),
+                                subgroupShuffle(p4, base_l + 4u),
+                                subgroupShuffle(p4, base_l + 8u),
+                                subgroupShuffle(p4, base_l + 12u)
+                            );
+                            if (gm_ok && c_col == 0u) {
+                                Uvec4WoBuf(pc.out_ptr + dst_row_off).data[dl] = u4;
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (apply_fwht_128) {
+            [[unroll]] for (uint g_base = 0u; g_base < D_CHUNKS; g_base += 8u) {
+                if (g_base < d_chunks) {
+                    [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+                        uint r = r_start + k * 2u;
+                        uint gm = m_base + r;
+                        bool gm_ok = (gm < pc.M);
+                        float inv_lk = subgroupShuffle(inv_l, r << 1u);
+                        float vals[8];
+                        [[unroll]] for (uint dl = 0u; dl < 8u; ++dl) {
+                            vals[dl] = gm_ok ? (o_reg[g_base + dl][k] * inv_lk) : 0.0;
+                        }
+                        fwht_128_coopmat_vals(vals, c_col);
+                        uint64_t row_f32_off = (uint64_t(gm) * uint64_t(pc.H_q) + uint64_t(h)) * uint64_t(head_dim) * uint64_t(4);
+                        uint64_t row_f16_off = (uint64_t(gm) * uint64_t(pc.H_q) + uint64_t(h)) * uint64_t(head_dim) * uint64_t(2);
+                        [[unroll]] for (uint dl = 0u; dl < 8u; ++dl) {
+                            uint d = (g_base + dl) * 16u + c_col;
+                            float ov = vals[dl];
+                            if (write_f32 && gm_ok) {
+                                F32WoBuf(pc.out_ptr + row_f32_off).data[d] = ov;
+                            }
+                            if (write_f16 && !write_f32) {
+                                float ov_c = clamp(ov, -65504.0, 65504.0);
+                                float ov_pair = subgroupShuffleXor(ov_c, 1u);
+                                if (gm_ok && (c_col & 1u) == 0u) {
+                                    U32WoBuf(pc.out_ptr + row_f16_off).data[d >> 1u] = packHalf2x16(vec2(ov_c, ov_pair));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+                uint r = r_start + k * 2u;
+                uint gm = m_base + r;
+                bool gm_ok = (gm < pc.M);
+                float inv_lk = subgroupShuffle(inv_l, r << 1u);
+                uint64_t row_f32_off = (uint64_t(gm) * uint64_t(pc.H_q) + uint64_t(h)) * uint64_t(head_dim) * uint64_t(4);
+                uint64_t row_f16_off = (uint64_t(gm) * uint64_t(pc.H_q) + uint64_t(h)) * uint64_t(head_dim) * uint64_t(2);
+                [[unroll]] for (uint dc = 0u; dc < D_CHUNKS; ++dc) {
+                    if (dc < d_chunks) {
+                        uint d = dc * 16u + c_col;
+                        float ov = gm_ok ? (o_reg[dc][k] * inv_lk) : 0.0;
+                        if (write_f32 && gm_ok) {
+                            F32WoBuf(pc.out_ptr + row_f32_off).data[d] = ov;
+                        }
+                        if (write_f16 && !write_f32) {
+                            float ov_c = clamp(ov, -65504.0, 65504.0);
+                            float ov_pair = subgroupShuffleXor(ov_c, 1u);
+                            if (gm_ok && (c_col & 1u) == 0u) {
+                                U32WoBuf(pc.out_ptr + row_f16_off).data[d >> 1u] = packHalf2x16(vec2(ov_c, ov_pair));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+#ifdef SHADER_CLOCK_PROFILE
+    if (is_clk_lane) {
+        clk_barrier_epilogue += (clockARB() - t_ep0);
+        U64Buf clk_buf = U64Buf(pc.clock_prof_ptr);
+        atomicAdd(clk_buf.data[0], clk_gmem_wait);
+        atomicAdd(clk_buf.data[1], clk_smem_rw);
+        atomicAdd(clk_buf.data[2], clk_dequant_alu);
+        atomicAdd(clk_buf.data[3], clk_mma_math);
+        atomicAdd(clk_buf.data[4], clk_barrier_epilogue);
+    }
+#endif
+}

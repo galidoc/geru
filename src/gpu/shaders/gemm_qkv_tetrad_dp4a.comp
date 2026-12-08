@@ -1,0 +1,215 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_integer_dot_product : require
+
+// Fused QKV (or KV when Nq==0 in final-layer N=1 slicing) Single-Dispatch Tetrad DP4A GEMM.
+// Dispatches one unified grid over Q, K, V tiles so `x_q8` stays hot in L2 cache and
+// eliminates 2 extra pipeline-bind + push-constant + dispatch calls per layer.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer U32RoBuf {
+    uint data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer U16RoBuf {
+    uint16_t data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32RoBuf {
+    float data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer F32WoBuf {
+    float data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t wq_ptr;
+    uint64_t wk_ptr;
+    uint64_t wv_ptr;
+    uint64_t x_q8_ptr;
+    uint64_t bq_ptr;
+    uint64_t bk_ptr;
+    uint64_t bv_ptr;
+    uint64_t oq_ptr;
+    uint64_t ok_ptr;
+    uint64_t ov_ptr;
+    uint M;
+    uint Nq;    // 0 to skip Q (e.g., final-layer KV-only pass)
+    uint Nk;
+    uint Nv;
+    uint K;
+    uint flags; // bit0=q_blockq8, bit1=k_blockq8, bit2=v_blockq8, bit4=q_v2_row, bit5=k_v2_row, bit6=v_v2_row
+} pc;
+
+shared uint smem_xq[32][9];
+shared float smem_xd[32];
+shared uint smem_w[4][8][9];
+shared float smem_wd[4][8];
+
+void main() {
+    uint q_tiles = (pc.Nq + 31u) >> 5u;
+    uint k_tiles = (pc.Nk + 31u) >> 5u;
+    uint v_tiles = (pc.Nv + 31u) >> 5u;
+    uint tile_id = gl_WorkGroupID.x;
+    uint m_base = gl_WorkGroupID.y * 32u;
+    if (m_base >= pc.M || tile_id >= q_tiles + k_tiles + v_tiles) {
+        return;
+    }
+
+    uint64_t w_ptr;
+    uint64_t bias_ptr;
+    uint64_t out_ptr;
+    uint N;
+    uint local_tile;
+    bool is_blockq8;
+    bool is_v2_row;
+    if (tile_id < q_tiles) {
+        w_ptr = pc.wq_ptr;
+        bias_ptr = pc.bq_ptr;
+        out_ptr = pc.oq_ptr;
+        N = pc.Nq;
+        local_tile = tile_id;
+        is_blockq8 = (pc.flags & 1u) != 0u;
+        is_v2_row = (pc.flags & 16u) != 0u;
+    } else if (tile_id < q_tiles + k_tiles) {
+        w_ptr = pc.wk_ptr;
+        bias_ptr = pc.bk_ptr;
+        out_ptr = pc.ok_ptr;
+        N = pc.Nk;
+        local_tile = tile_id - q_tiles;
+        is_blockq8 = (pc.flags & 2u) != 0u;
+        is_v2_row = (pc.flags & 32u) != 0u;
+    } else {
+        w_ptr = pc.wv_ptr;
+        bias_ptr = pc.bv_ptr;
+        out_ptr = pc.ov_ptr;
+        N = pc.Nv;
+        local_tile = tile_id - q_tiles - k_tiles;
+        is_blockq8 = (pc.flags & 4u) != 0u;
+        is_v2_row = (pc.flags & 64u) != 0u;
+    }
+
+    uint total_tetrads = N >> 2u;
+    uint t_base = local_tile * 8u;
+    uint tid = gl_LocalInvocationID.x;
+    uint warp_id = tid >> 5u;
+    uint lane = tid & 31u;
+    uint n_blocks = pc.K >> 5u;
+
+    uint64_t panel_bytes = uint64_t(total_tetrads) * uint64_t(n_blocks) * uint64_t(128);
+    uint64_t scales_ptr = w_ptr + panel_bytes;
+    uint64_t x_row_stride_bytes = uint64_t(n_blocks) * uint64_t(40);
+    uint64_t w_tet_stride_bytes = uint64_t(n_blocks) * uint64_t(128);
+    uint64_t s_tet_stride_bytes = uint64_t(n_blocks) * uint64_t(8);
+    uint64_t tile16_stride_bytes = uint64_t(64u) + uint64_t(pc.K) * uint64_t(16u);
+
+    float acc[8];
+    for (uint r = 0u; r < 8u; ++r) {
+        acc[r] = 0.0;
+    }
+
+    for (uint b = 0u; b < n_blocks; ++b) {
+        for (uint idx = tid; idx < 256u; idx += 128u) {
+            uint tm = idx >> 3u;
+            uint u = idx & 7u;
+            uint gm = m_base + tm;
+            uint val = 0u;
+            if (gm < pc.M) {
+                U32RoBuf xb = U32RoBuf(pc.x_q8_ptr + uint64_t(gm) * x_row_stride_bytes + uint64_t(b) * uint64_t(40));
+                val = xb.data[u];
+            }
+            smem_xq[tm][u] = val;
+        }
+        if (tid < 32u) {
+            uint gm = m_base + tid;
+            float dx = 0.0;
+            if (gm < pc.M) {
+                U32RoBuf xb = U32RoBuf(pc.x_q8_ptr + uint64_t(gm) * x_row_stride_bytes + uint64_t(b) * uint64_t(40));
+                dx = uintBitsToFloat(xb.data[8]);
+            }
+            smem_xd[tid] = dx;
+        }
+
+        for (uint j = 0u; j < 2u; ++j) {
+            uint t = t_base + warp_id * 2u + j;
+            uint w_s = 0u;
+            if (t < total_tetrads) {
+                if (is_v2_row) {
+                    uint nt16 = t >> 2u;
+                    uint sub_t = t & 3u;
+                    uint64_t tile_base = w_ptr + uint64_t(nt16) * tile16_stride_bytes;
+                    U32RoBuf wb = U32RoBuf(tile_base + uint64_t(64u + b * 512u + sub_t * 128u));
+                    w_s = wb.data[lane];
+                } else {
+                    U32RoBuf wb = U32RoBuf(w_ptr + uint64_t(t) * w_tet_stride_bytes + uint64_t(b) * uint64_t(128));
+                    w_s = wb.data[lane] ^ 0x80808080u;
+                }
+            }
+            smem_w[warp_id][j * 4u + (lane >> 3u)][lane & 7u] = w_s;
+
+            if (is_blockq8 && !is_v2_row && lane < 4u) {
+                float dw = 0.0;
+                if (t < total_tetrads) {
+                    U16RoBuf sb = U16RoBuf(scales_ptr + uint64_t(t) * s_tet_stride_bytes + uint64_t(b) * uint64_t(8));
+                    dw = unpackHalf2x16(uint(sb.data[lane])).x;
+                }
+                smem_wd[warp_id][j * 4u + lane] = dw;
+            }
+        }
+        barrier();
+
+        uint x0 = smem_xq[lane][0];
+        uint x1 = smem_xq[lane][1];
+        uint x2 = smem_xq[lane][2];
+        uint x3 = smem_xq[lane][3];
+        uint x4 = smem_xq[lane][4];
+        uint x5 = smem_xq[lane][5];
+        uint x6 = smem_xq[lane][6];
+        uint x7 = smem_xq[lane][7];
+        float dx = smem_xd[lane];
+
+        for (uint r = 0u; r < 8u; ++r) {
+            int idot = 0;
+            idot = dotPacked4x8AccSatEXT(int(smem_w[warp_id][r][0]), int(x0), idot);
+            idot = dotPacked4x8AccSatEXT(int(smem_w[warp_id][r][1]), int(x1), idot);
+            idot = dotPacked4x8AccSatEXT(int(smem_w[warp_id][r][2]), int(x2), idot);
+            idot = dotPacked4x8AccSatEXT(int(smem_w[warp_id][r][3]), int(x3), idot);
+            idot = dotPacked4x8AccSatEXT(int(smem_w[warp_id][r][4]), int(x4), idot);
+            idot = dotPacked4x8AccSatEXT(int(smem_w[warp_id][r][5]), int(x5), idot);
+            idot = dotPacked4x8AccSatEXT(int(smem_w[warp_id][r][6]), int(x6), idot);
+            idot = dotPacked4x8AccSatEXT(int(smem_w[warp_id][r][7]), int(x7), idot);
+            float dw = is_blockq8 ? smem_wd[warp_id][r] : 1.0;
+            acc[r] += float(idot) * dx * dw;
+        }
+        barrier();
+    }
+
+    uint gm = m_base + lane;
+    if (gm < pc.M) {
+        F32RoBuf row_scales = F32RoBuf(scales_ptr);
+        bool has_bias = (bias_ptr != uint64_t(0));
+        F32WoBuf out_row_buf = F32WoBuf(out_ptr + uint64_t(gm) * uint64_t(N) * uint64_t(4));
+        uint row_base = (t_base + warp_id * 2u) * 4u;
+        for (uint r = 0u; r < 8u; ++r) {
+            uint row = row_base + r;
+            if (row < N) {
+                float val = acc[r];
+                if (is_v2_row) {
+                    uint64_t t_base_ep = w_ptr + uint64_t(row >> 4u) * tile16_stride_bytes;
+                    val *= F32RoBuf(t_base_ep).data[row & 15u];
+                } else if (!is_blockq8) {
+                    val *= row_scales.data[row];
+                }
+                uint64_t bias_addr = has_bias ? (bias_ptr + uint64_t(row) * uint64_t(4)) : w_ptr;
+                float b_val = F32RoBuf(bias_addr).data[0];
+                if (has_bias) {
+                    val += b_val;
+                }
+                out_row_buf.data[row] = val;
+            }
+        }
+    }
+}
