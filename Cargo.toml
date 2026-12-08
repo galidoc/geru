@@ -21,6 +21,10 @@ crate-type = ["cdylib", "rlib"]
 default = ["cli-tools"]
 cli-tools = ["dep:serde_json"]
 
+[[bin]]
+name = "geru"
+path = "src/main.rs"
+
 [dependencies]
 geru-format = { path = "crates/geru-format" }
 memmap2 = "0.9"
