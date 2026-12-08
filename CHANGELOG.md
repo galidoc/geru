@@ -1,0 +1,23 @@
+# Changelog
+
+Notable changes to GERu are recorded here. This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html), and published parity and benchmark reports reference the runtime version they were measured on.
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-07
+
+Initial public pre-release.
+
+### Added
+
+- Standalone pure-Rust embedding runtime (`geru_rt`), built as both a Rust library and a C-compatible shared library (`cdylib`).
+- `geru` CLI for single-request text embedding with plain and JSON output, thread selection, Matryoshka dimension truncation (`--mrl`), and `-V` / `--version`.
+- Bounded memory streaming (`--max-ram-mb` and `--max-vram-mb`) so models larger than available RAM or VRAM can run within an explicit memory limit.
+- Built-in pure-Rust tokenizer matching upstream HuggingFace tokenization without Python or external runtime dependencies.
+- Hardware and environment diagnostics via `geru --doctor`, including a built-in `--self-test` numerical check and diagnostic log output (`--log-file`).
+- Standalone `.geru` v0.1 container format with checksummed headers and structural validation before loading ([format specification](docs/geru-format.md)).
+- `geru-pack` offline tool for converting local HuggingFace model directories into `.geru` files, along with `inspect`, `verify`, and `compare` commands.
+- Validated support on Windows and Linux (x86-64) with AMD AVX-512 CPUs and NVIDIA CUDA (RTX 4090, using a standard NVIDIA driver with no CUDA Toolkit needed to build) across `microsoft/harrier-oss-v1-0.6b`, `Qwen/Qwen3-Embedding-4B`, and `Qwen/Qwen3-Embedding-8B`.
+
+[Unreleased]: https://github.com/galidoc/geru/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/galidoc/geru/releases/tag/v0.1.0
