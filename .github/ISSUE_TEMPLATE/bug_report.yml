@@ -1,0 +1,59 @@
+name: Bug Report
+description: Report a crash, incorrect output, or runtime issue in GERu
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue in GERu. Please attach the diagnostic outputs below so we can reproduce and diagnose it quickly.
+
+        **Privacy note:** `--log-file` never records your input text, documents, or queries, and it redacts model paths and user-home filesystem paths down to basenames. Still, please review attached files before posting if you are in a sensitive environment.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Concise description of the crash, error, or unexpected behavior.
+    validations:
+      required: true
+
+  - type: textarea
+    id: crash_banner
+    attributes:
+      label: Crash Report / Error Output
+      description: Paste any `=== GERu CRASH REPORT (...) ===` banner or error message printed to stderr.
+      render: text
+
+  - type: textarea
+    id: doctor_json
+    attributes:
+      label: Doctor Output
+      description: Run `geru --doctor --self-test --json > geru-doctor.json` and paste or attach its contents (leave blank if `geru` failed to build or `--doctor` crashed).
+
+  - type: textarea
+    id: diagnostic_log
+    attributes:
+      label: Diagnostic Log (--log-file)
+      description: |
+        If reproducible, run:
+        `geru --model <file> --prompt "Hello world" --verbose --log-file geru-debug.log`
+        and paste or attach `geru-debug.log` (omits prompt/doc text and redacts user paths).
+
+  - type: dropdown
+    id: model_format
+    attributes:
+      label: Model Format
+      options:
+        - ".geru"
+        - ".gguf"
+        - "N/A (e.g., --doctor, geru-pack, or build issue)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps / Command
+      description: Exact CLI flags used (redact any confidential file paths or prompt text).
+      render: bash

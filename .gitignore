@@ -1,0 +1,66 @@
+# GERu — gitignore
+# NOTE: scratch/skip-listed test files (tests/scr_*, tests/test_stepc_*, etc.)
+# are handled in .git/info/exclude — intentionally NOT duplicated here.
+
+# --- Rust build artifacts ---
+target/
+scratch/
+**/*.rs.bk
+
+# --- GERu standalone model container artifacts ---
+# <model>.geru (+ atomic .tmp staging writes)
+*.geru
+*.geru.tmp*
+*.geru-*
+# local .geru directory/file (defensive)
+.geru/
+.geru
+
+# --- Local benchmark/inference logs (default runtime output dir, gitignored) ---
+/benchmarks/logs/
+/logs/
+/logs_harrier_*.txt
+/*.log
+llama270m_*/
+llama270m_*
+
+# --- Local model weights & HF checkpoints (kept inside benchmarks/models, never tracked) ---
+/benchmarks/models/
+/models/
+*.gguf
+*.safetensors
+*.onnx
+
+# --- Local competitor runtimes (llama.cpp etc., kept inside benchmarks/runtimes, never tracked) ---
+/benchmarks/runtimes/
+/llama-cpp/
+
+# --- Editor / IDE junk ---
+.vscode/
+.idea/
+.cursor/
+*.swp
+
+# --- OS junk ---
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# --- Pixi environments, caches, datasets, oracle binaries & Python bytecode ---
+/.pixi/
+/benchmarks/.pixi/
+**/.pixi/
+/benchmarks/.cache/
+/benchmarks/results/
+/benchmarks/datasets_raw/
+/benchmarks/oracle/*/*.f32
+__pycache__/
+*.py[cod]
+
+# --- Personal local backup scripts & compressed archives ---
+/backup_repo.ps1
+/backup_repo.cmd
+/backups/
+/*.7z
+/*.zip
+
