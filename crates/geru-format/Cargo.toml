@@ -1,0 +1,11 @@
+[package]
+name = "geru-format"
+version = "0.1.0"
+edition = "2021"
+authors = ["Irsyad Aminuddin"]
+license = "MPL-2.0"
+repository = "https://github.com/galidoc/geru"
+homepage = "https://galidoc.com"
+description = "Zero-dependency standalone multimodal .geru container specification, cryptographic checksums, and zero-trust binary validator"
+
+[dependencies]
