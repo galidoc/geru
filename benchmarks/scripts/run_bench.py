@@ -6433,12 +6433,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--with-parity",
         action="store_true",
-        help="Run Tier-1 cross-runtime parity checks into the report and results.json.",
+        help="Run direct cross-runtime parity checks into the report and results.json.",
     )
     parser.add_argument(
         "--with-mteb",
         action="store_true",
-        help="Run Tier-2 MTEB-11 parity checks into the report and results.json.",
+        help="Run the custom 11-task MTEB (MTEB-11) evaluation into the report and results.json.",
     )
     parser.add_argument(
         "--comment",

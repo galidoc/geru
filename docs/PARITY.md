@@ -4,22 +4,25 @@ GERu is not trying to trade away accuracy or aggressively compress models just t
 
 ---
 
-## 1. Two-Tier Verification Approach
+## 1. How Parity Is Checked
 
-### Tier 1: Direct Vector, Tokenizer & Retrieval Checks (`geru-parity`)
+Parity is checked in two ways: direct comparison of token IDs and output vectors against PyTorch `BF16` (including small similarity and retrieval sanity checks), followed by downstream task quality on a custom 11-task MTEB subset.
+
+### Direct Output Checks (`geru-parity`)
 
 `geru-parity` compares GERu outputs directly against pre-computed PyTorch `BF16` reference embeddings generated from the upstream HuggingFace model directory:
 
 1. **Tokenizer Exact Match:** Compares token IDs produced by GERu's pure-Rust tokenizer against upstream HuggingFace `AutoTokenizer` across all evaluation texts and adversarial Unicode/normalization edge cases.
-2. **Vector Similarity:** Measures cosine similarity (mean, standard deviation `SD`, 1st-percentile tail `p01`, and minimum), angular error, and L2 drift against PyTorch `BF16` reference vectors across short and long inputs, including truncated Matryoshka (`MRL`) output dimensions.
-3. **Downstream Sanity Checks:** Evaluates human-labeled similarity (`STSBenchmark` Spearman rank correlation) and retrieval (`SciFact` `nDCG@10`), plus cross-index top-1 self-retrieval (checking whether each embedded text's nearest match in the PyTorch reference index is the exact same text).
-4. **Full vs. Memory-Capped Consistency:** Verifies bounded drift between full-resident execution and memory-capped streaming (`--max-ram-mb` and `--max-vram-mb`).
+2. **Vector Health & Similarity:** Verifies zero non-finite values and unit-norm error within `1e-3`, then measures cosine similarity (mean, standard deviation `SD`, 1st-percentile tail `p01`, and minimum), angular error, and L2 drift against PyTorch `BF16` reference vectors across short and long inputs, including truncated Matryoshka (`MRL`) output dimensions.
+3. **Small Similarity & Retrieval Sanity Checks:** Evaluates small diagnostic subsets of `STSBenchmark` (90 pairs, Spearman rank correlation) and `SciFact` (40 queries over 140 passages, `nDCG@10` and top-10 neighbor overlap), plus cross-index top-1 self-retrieval across all 451 prompts (checking whether each embedded text's nearest match in the PyTorch reference index is the exact same text).
+4. **Single-Request vs. Batched Consistency:** Checks vector agreement between single-request (`B=1`) and batched execution (across a stratified slice by default, or all 451 prompts with `--single-doc-full`).
+5. **Full vs. Memory-Capped Consistency (GERu):** Under `--strict-gates`, verifies zero numerical drift on `.geru` containers across a 6-text anchor slice between full-resident execution and memory-capped streaming (`--max-ram-mb` and `--max-vram-mb`). On CPU, `run_cross_runtime_parity.py --bounded-caps` also records maximum cosine drift under `--max-ram-mb` across all 451 prompts.
 
-For multi-runtime comparisons on the same evaluation corpus, [benchmarks/scripts/run_cross_runtime_parity.py](../benchmarks/scripts/run_cross_runtime_parity.py) runs these Tier-1 checks across `GERu`, `llama.cpp`, HuggingFace Text Embeddings Inference (`TEI`), and `vLLM`.
+For multi-runtime comparisons on the same evaluation corpus, [benchmarks/scripts/run_cross_runtime_parity.py](../benchmarks/scripts/run_cross_runtime_parity.py) runs the tokenizer, vector health and similarity, small similarity and retrieval sanity checks, and single-request vs. batched consistency checks across `GERu`, `llama.cpp`, HuggingFace Text Embeddings Inference (`TEI`), and `vLLM`.
 
-### Tier 2: Standard MTEB Benchmark Suite (`run_mteb_parity.py`)
+### Downstream MTEB Evaluation (`run_mteb_parity.py`)
 
-[benchmarks/scripts/run_mteb_parity.py](../benchmarks/scripts/run_mteb_parity.py) evaluates an 11-task subset of the official Python Massive Text Embedding Benchmark (`mteb`) across all 7 categories (retrieval, semantic textual similarity, classification, clustering, pair classification, reranking, and bitext mining). Alongside `PyTorch BF16` and `GERu`, it supports HTTP adapters for `llama.cpp`, `TEI`, and `vLLM`. It also runs cross-index retrieval checks by searching a stored PyTorch `BF16` document index with queries embedded by each candidate runtime (measured in `nDCG@10`), along with top-1 self-retrieval (`Self-Retrieval@1`) across the same pair of indexes.
+[benchmarks/scripts/run_mteb_parity.py](../benchmarks/scripts/run_mteb_parity.py) evaluates an 11-task subset of the official Python Massive Text Embedding Benchmark (`mteb`) across 7 MTEB categories (retrieval, semantic textual similarity, classification, clustering, pair classification, reranking, and bitext mining). Alongside `PyTorch BF16` and `GERu`, it supports HTTP adapters for `llama.cpp`, `TEI`, and `vLLM`. It also runs cross-index retrieval checks by searching a stored PyTorch `BF16` document index with queries embedded by each candidate runtime (measured in `nDCG@10`), along with top-1 self-retrieval (`Self-Retrieval@1`) across the same pair of indexes.
 
 ---
 
@@ -44,14 +47,14 @@ pixi run --manifest-path benchmarks/pixi.toml prepare-datasets
 pixi run --manifest-path benchmarks/pixi.toml prepare-models
 pixi run --manifest-path benchmarks/pixi.toml oracle
 
-# 2. Run quick Tier-1 parity gates
+# 2. Run quick direct parity gates
 cargo run --release --bin geru-parity -- --quick --strict-gates
 
-# 3. Run full Tier-1 strict parity on CPU or CUDA GPU
+# 3. Run full direct parity checks on CPU or CUDA GPU
 cargo run --release --bin geru-parity -- --standalone --strict-gates --device cpu
 cargo run --release --bin geru-parity -- --standalone --strict-gates --device cuda
 
-# 4. Run Tier-2 official MTEB parity (see --help for model and output options)
+# 4. Run the 11-task MTEB evaluation (see --help for model and output options)
 pixi run --manifest-path benchmarks/pixi.toml python benchmarks/scripts/run_mteb_parity.py --help
 ```
 
@@ -59,7 +62,7 @@ pixi run --manifest-path benchmarks/pixi.toml python benchmarks/scripts/run_mteb
 
 ## 4. Verified Results
 
-The results below were measured on GERu `0.1.0` against upstream HuggingFace PyTorch `BF16` checkpoints (451 direct prompts for Tier 1 and `mteb 2.27.25` for Tier 2, 2026-12-07).
+The results below were measured on GERu `0.1.0` against upstream HuggingFace PyTorch `BF16` checkpoints (451 direct prompts and an 11-task evaluation with `mteb 2.27.25`, 2026-12-07).
 
 Two details help keep the numbers in context. First, cosine similarity is reported as mean ± SD, and MTEB-11 is a custom unweighted average across 11 tasks in 7 categories (0-100 scale), designed for comparing runtimes on identical prompts rather than acting as a full leaderboard score (deltas are computed from unrounded scores before display). Second, the PyTorch `BF16` baseline shifts slightly between CPU and GPU because of normal floating-point ordering and k-means clustering variance, so each section compares against the PyTorch run on the same device.
 
@@ -76,7 +79,7 @@ Measured on Linux (x86-64) with 16 dedicated AMD EPYC Zen 5 cores.
 | Qwen3-Embedding-8B | PyTorch | BF16 | 1.000000 | - | 73.74 |
 |  | GERu | INT8 | 0.999381 ± 0.000259 | 0.997012 | 73.99 (+0.25) |
 
-All three models passed every Tier-1 check with zero non-finite values, 100% exact tokenizer matches across standard and edge-case prompts, and 100% top-1 self-retrieval. Running under forced `--max-ram-mb` streaming limits (sized to keep at most 8 layers resident and stream the rest from disk) also produced identical vectors to full-memory execution, confirming that layer streaming does not introduce numerical drift. In the MTEB-11 results above, the `+0.25` difference on `Qwen3-Embedding-8B` comes mostly from the clustering task (`BiorxivClusteringS2S.v2`), where k-means naturally shifts more than retrieval or similarity metrics under tiny floating-point changes; the remaining tasks stayed tightly aligned with PyTorch.
+All three models passed every direct parity check with zero non-finite values, 100% exact tokenizer matches across standard and edge-case prompts, and 100% top-1 self-retrieval. Running under forced `--max-ram-mb` streaming limits (sized to keep at most 8 layers resident and stream the rest from disk) also produced identical vectors on the 6-text anchor slice compared with full-memory execution, confirming that layer streaming does not introduce numerical drift. In the MTEB-11 results above, the `+0.25` difference on `Qwen3-Embedding-8B` comes mostly from the clustering task (`BiorxivClusteringS2S.v2`), where k-means naturally shifts more than retrieval or similarity metrics under tiny floating-point changes; the remaining tasks stayed tightly aligned with PyTorch.
 
 <details>
 <summary>Per-task CPU MTEB-11 breakdown (11 tasks)</summary>
@@ -125,7 +128,7 @@ Measured on Linux (x86-64) with an RTX 4090, comparing GERu `0.1.0` (`INT8`) alo
 |  | llama.cpp | Q8_0 | 0.999598 ± 0.000367 | 0.994355 | 73.96 (0.00) |
 |  | GERu | INT8 | 0.999389 ± 0.000239 | 0.997170 | 73.96 (0.00) |
 
-On CUDA, GERu matched HuggingFace tokenization on every Tier-1 prompt and stayed bit-exact under forced `--max-vram-mb` streaming (capped to keep at most 8 layers resident in VRAM so remaining layers stream). In the same suite, `llama.cpp` differed on two edge-case tokenizer prompts, which accounts for its lower minimum cosine values. On `Qwen3-Embedding-8B`, `TEI FP16` returned one non-finite vector in Tier 1 (excluded from its cosine average above) and three non-finite vectors on `AskUbuntuDupQuestions`, so the overall MTEB-11 average is omitted, though the other ten tasks matched PyTorch closely.
+On CUDA, GERu matched HuggingFace tokenization on every direct parity prompt and stayed bit-exact on the 6-text anchor slice under forced `--max-vram-mb` streaming (capped to keep at most 8 layers resident in VRAM so remaining layers stream). In the same suite, `llama.cpp` differed on two edge-case tokenizer prompts, which accounts for its lower minimum cosine values. On `Qwen3-Embedding-8B`, `TEI FP16` returned one non-finite vector in the direct parity checks (excluded from its cosine average above) and three non-finite vectors on `AskUbuntuDupQuestions`, so the overall MTEB-11 average is omitted, though the other ten tasks matched PyTorch closely.
 
 We also checked cross-index retrieval on GPU by querying a stored PyTorch `BF16` document index with vectors generated by each runtime. Across all four retrieval tasks and all three models, GERu `INT8` stayed closely aligned with using PyTorch `BF16` for both documents and queries and preserved 100% top-1 self-retrieval, meaning existing PyTorch indexes for these models can be queried directly without re-indexing.
 

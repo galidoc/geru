@@ -1,15 +1,18 @@
-"""Run Full 5-Pillar Tier-1 cross-runtime parity against the PyTorch BF16 golden oracle.
+"""Run full 5-pillar direct cross-runtime parity against the PyTorch BF16 golden oracle.
 
 Evaluates all N=451 prompts from `benchmarks/.cache/oracle/<model>/suite_spec.json`
-and `oracle_bf16.f32` across `geru_cuda`, `llamacpp_cuda`, `tei_gpu`,
-`vllm_offline_gpu`, and `vllm_gpu`, scoring every runtime identically on:
-  - Pillar 1: Tokenizer Exact Match (451/451 overall + 36/36 adversarial edge cases)
+and `oracle_bf16.f32` across CPU (`geru_cpu`, `llamacpp_cpu`) and GPU (`geru_cuda`,
+`llamacpp_cuda`, `tei_gpu`, `vllm_offline_gpu`, `vllm_gpu`) runtimes, evaluating each runtime on:
+  - Pillar 1: Tokenizer Exact Match (451/451 overall + 36/36 adversarial edge cases;
+              `vllm_gpu` uses `AutoTokenizer` when available)
   - Pillar 2: Cosine Distribution (Mean/p50/p05/p01/Min vs BF16 Oracle), Raw Health
               (NaN/Inf, Max Norm Err), MRL Slice Floors, and Long-Context (N=9)
   - Pillar 3: Mini-STSBenchmark (90 pairs, Spearman*100 vs Oracle)
   - Pillar 4: Mini-BEIR SciFact (40 queries / 140 docs: nDCG@10, Top-1, Top-10 ANN)
-              + Full-Corpus Cross-Index Self-Retrieval@1
-  - Pillar 5: B=1 Single-Doc vs Batched Consistency (cross-regime B>=2 batching)
+              + 451-Prompt Cross-Index Self-Retrieval@1
+  - Pillar 5: B=1 Single-Doc vs Batched Consistency (cross-regime B>=2 batching;
+              GERu evaluates `*_e2e.f32` alongside B=1 vs batched checks, while HTTP
+              and offline baselines score B=1 directly)
 
 Uses Python standard library only in the main process so it runs cleanly under
 both local Pixi and host Python 3, delegating vLLM calls to `--vllm-python`.
@@ -586,7 +589,7 @@ def evaluate_pillar5_batch(
     parsed_geru_p5: tuple[float, float] | None = None,
     batch_errors: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Evaluate B=1 Single-Doc vs Batched (`B>=2`) consistency against Tier-1 cross-regime floor."""
+    """Evaluate B=1 Single-Doc vs Batched (`B>=2`) consistency against the direct parity cross-regime floor."""
     floor = 0.9990 if expected_dim < 2048 else 0.9975
     if parsed_geru_p5 is not None:
         mean_cos, min_cos = parsed_geru_p5
@@ -650,7 +653,7 @@ def evaluate_against_oracle(
     batch_errors: list[dict[str, Any]] | None = None,
     parsed_geru_p5: tuple[float, float] | None = None,
 ) -> dict[str, Any]:
-    """Compute full 5-Pillar Tier-1 metrics and verdicts against `oracle_bf16.f32`."""
+    """Compute full 5-Pillar direct parity metrics and verdicts against `oracle_bf16.f32`."""
     texts = [str(t) for t in spec["texts"]]
     n_total = len(oracle_vecs)
     if len(candidate_vecs) != n_total or len(texts) != n_total:
@@ -1696,13 +1699,13 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     prec_str = ", ".join(precs) if precs else str(report.get("dtype_requested") or "N/A")
 
     lines: list[str] = [
-        "# Cross-Runtime Full 5-Pillar Tier-1 Parity Report (vs. PyTorch BF16 Oracle)",
+        "# Cross-Runtime Direct Parity Report (vs. PyTorch BF16 Oracle)",
         "",
         f"- **Generated:** `{report.get('generated_utc', 'unknown')}`",
         f"- **GERu version:** `{report.get('geru_version', 'unknown')}`",
         f"- **Environment:** {os_label} | Oracle device: {dev_str} | Precision(s): {prec_str}",
         f"- **Reference Oracle:** `benchmarks/.cache/oracle/<model>/oracle_bf16.f32` (`torch.bfloat16`, SHA-256 verified)",
-        f"- **Tier-1 Gates:** `P1` Tok `{tok_gate}`, `P2` RawHealth (`Err=0`, `NaN=0`, `Norm<=1e-3`) + `Mean>={TIER1_MEAN_FLOOR:.4f}` + `p01>={TIER1_P01_FLOOR:.4f}` + `Min>={TIER1_MIN_FLOOR:.4f}` + `MRL` + `LongCtx`, `P3` STS `|Delta|<={STS_HARD_DELTA:.2f}`, `P4` `SelfRet=100%` & `Top10 ANN>={BEIR_ANN_TOP10_FLOOR:.0f}%`, `P5` `B=1 vs Batch` (`0.9990` / `0.9975`)",
+        f"- **Direct Parity Gates:** `P1` Tok `{tok_gate}`, `P2` RawHealth (`Err=0`, `NaN=0`, `Norm<=1e-3`) + `Mean>={TIER1_MEAN_FLOOR:.4f}` + `p01>={TIER1_P01_FLOOR:.4f}` + `Min>={TIER1_MIN_FLOOR:.4f}` + `MRL` + `LongCtx`, `P3` STS `|Delta|<={STS_HARD_DELTA:.2f}`, `P4` `SelfRet=100%` & `Top10 ANN>={BEIR_ANN_TOP10_FLOOR:.0f}%`, `P5` `B=1 vs Batch` (`0.9990` / `0.9975`)",
         "",
         "## Combined 5-Pillar Matrix (All Models & Runtimes)",
         "",
@@ -1801,7 +1804,7 @@ def merge_reports(json_paths: list[Path], manifest_models: dict[str, Any]) -> di
 
 
 def run_self_test() -> int:
-    """Offline validation of all 5 Tier-1 pillars, NaN/Inf handling, batch builder, and merging."""
+    """Offline validation of all 5 direct parity pillars, NaN/Inf handling, batch builder, and merging."""
     with tempfile.TemporaryDirectory(prefix="geru_cross_parity_selftest_") as td:
         root = Path(td)
         odir = root / "oracle" / "toy"

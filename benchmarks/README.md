@@ -1,6 +1,6 @@
 # GERu Benchmark & Parity Harness
 
-This directory contains the reproducible setup, parity, and benchmarking harness for GERu, managed through [Pixi](https://prefix.dev/) so Python dependencies, evaluation datasets, PyTorch reference outputs, and baseline runtimes can be set up cleanly without manual virtual environments. See [Parity Methodology & Verification](../docs/PARITY.md) for details on Tier-1 (direct vector, tokenizer, and small retrieval checks) and Tier-2 (11-task `mteb` evaluation) parity checks.
+This directory contains the reproducible setup, parity, and benchmarking harness for GERu, managed through [Pixi](https://prefix.dev/) so Python dependencies, evaluation datasets, PyTorch reference outputs, and baseline runtimes can be set up cleanly without manual virtual environments. See [Parity Methodology & Verification](../docs/PARITY.md) for details on the direct output checks (tokenizer match, vector health and similarity, and small similarity/retrieval sanity checks) and the custom 11-task `mteb` evaluation.
 
 ---
 
@@ -38,7 +38,7 @@ Common options for `pixi run bench` (and `bench-cpu` / `bench-gpu`):
 - `--models`: Select models (`harrier,qwen3_4b,qwen3_8b` or `all`).
 - `--device`: Target device (`cpu`, `cuda`, or `vulkan`) when calling `pixi run bench` directly (already pre-set by `bench-cpu` and `bench-gpu`). Fails fast if the requested GPU is not detected instead of silently falling back to CPU. Optional for `pixi run preflight`; `vulkan` is experimental and outside current pre-release validation.
 - `--runtimes`: Choose runtimes to compare (`geru,llamacpp,tei,vllm`).
-- `--with-parity` / `--with-mteb`: Include Tier-1 cross-runtime parity or Tier-2 11-task `mteb` checks in the run.
+- `--with-parity` / `--with-mteb`: Include direct cross-runtime parity checks or the 11-task `mteb` evaluation in the run.
 - `--threads`: Pin CPU worker thread count.
 - `--comment`: Attach a short note to the generated report header.
 
@@ -63,7 +63,7 @@ pixi run oracle
 
 # Parity checks
 pixi run parity-quick      # Fast stratified tokenizer & cosine check
-pixi run parity            # Full Tier-1 parity suite
+pixi run parity            # Full direct parity checks (GERu vs. PyTorch BF16)
 
 # Individual geru-benchmark suites
 pixi run smoke             # Quick single-run sanity check
@@ -122,7 +122,7 @@ When recording numbers for comparison:
   - `prepare_datasets.py` & `build_corpus.py`: Prepares evaluation datasets and builds parity inputs.
   - `prepare_models.py`: Downloads official HuggingFace checkpoints and packs `.geru` files and `Q8_0` `.gguf` files for the `llama.cpp` baseline.
   - `generate_oracle.py`: Generates PyTorch `BF16` reference embeddings.
-  - `run_mteb_parity.py`: Runs official Tier-2 `mteb` comparisons against PyTorch `BF16`.
-  - `run_cross_runtime_parity.py`: Cross-runtime embedding parity checks.
+  - `run_mteb_parity.py`: Runs the 11-task `mteb` evaluation against PyTorch `BF16`.
+  - `run_cross_runtime_parity.py`: Runs the 451-prompt direct parity checks across `GERu`, `llama.cpp`, `TEI`, and `vLLM`.
   - `run_linux_bench.py`: Helper for running Linux benchmarks in Docker containers or on native bare-metal hosts (pass `--help` for options).
   - `run_repro.py`: Stage runner backing the individual `pixi run` tasks above.

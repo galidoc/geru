@@ -100,4 +100,4 @@ pixi run --manifest-path benchmarks/pixi.toml bench -- \
   --reps 10 --cold-reps 10 --evict-os-cache --with-parity
 ```
 
-Add `--with-mteb` to also run the 11-task MTEB suite from [PARITY.md](PARITY.md). `TEI` and `vLLM` can run either natively (as measured above) or via Docker containers.
+Add `--with-mteb` to also run the custom 11-task MTEB evaluation from [PARITY.md](PARITY.md). `TEI` and `vLLM` can run either natively (as measured above) or via Docker containers.

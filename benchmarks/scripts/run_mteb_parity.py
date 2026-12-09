@@ -1,7 +1,7 @@
-"""Tier-2 Official MTEB-11 Parity Harness (`PyTorch` vs `GERu`).
+"""Custom 11-task MTEB (MTEB-11) parity harness comparing runtimes against PyTorch.
 
 Evaluates `microsoft/harrier-oss-v1-0.6b`, `Qwen/Qwen3-Embedding-4B`, and
-`Qwen/Qwen3-Embedding-8B` across the 11 official MTEB tasks covering all 7 MTEB categories:
+`Qwen/Qwen3-Embedding-8B` across a custom 11-task subset of official `mteb` tasks covering 7 MTEB categories:
   1. Retrieval: `SciFact`, `NFCorpus`, `ArguAna`, `CosQA`
   2. STS: `STSBenchmark`, `STS17`
   3. Reranking: `AskUbuntuDupQuestions`
@@ -10,15 +10,16 @@ Evaluates `microsoft/harrier-oss-v1-0.6b`, `Qwen/Qwen3-Embedding-4B`, and
   6. Pair Classification: `TwitterURLCorpus`
   7. Bitext Mining: `BUCC.v2`
 
-Wraps both PyTorch (`AutoModel`, `last_token_pool`, L2 norm) and `geru-parity --embed-jsonl`
-as official MTEB `EncoderProtocol` models, enforces exact model-card prompt formatting,
-caches unique text embeddings per `(model, backend, task)`, and computes:
-  - Official MTEB Score, `Delta MTEB`, Suite Mean, Category Summary, and
-    paired bootstrap 95% CIs (`B=2000`) on STS and Retrieval.
+Wraps PyTorch (`AutoModel`, `last_token_pool`, L2 norm), `geru-parity --embed-jsonl`,
+and HTTP adapters (`llama.cpp`, `TEI`, `vLLM`) as `mteb` `AbsEncoder` models, enforces exact
+model-card prompt formatting, caches unique text embeddings per `(model, backend, task)`,
+and computes:
+  - Per-task `mteb` score, `Delta vs. PyTorch`, unweighted 11-task Suite Mean,
+    Category Summary, and paired bootstrap 95% CIs (`B=2000`) on STS and Retrieval.
   - Vector-Space Cosine Fidelity vs PyTorch BF16 (`Mean`, `Std`,
     `p50`, `p05`, `p01`, `p001`, `Min`), `Raw Norm Max Error`, and `NaN/Inf Count`.
-  - Cross-Index Retrieval (`Self-Retrieval@1` GERu <-> BF16 and
-    Asymmetric `Queries=GERu -> Corpus=PyTorch BF16` `nDCG@10`).
+  - Cross-Index Retrieval (`Self-Retrieval@1` candidate <-> PyTorch BF16 and
+    Asymmetric `Queries=candidate -> Corpus=PyTorch BF16` `nDCG@10`).
 """
 
 from __future__ import annotations
@@ -1007,7 +1008,7 @@ def build_mteb_model_meta(repo_id: str, backend: str, dim: int) -> ModelMeta:
 
 
 class ParityMtebEncoder(AbsEncoder):
-    """Official MTEB `EncoderProtocol` wrapper that caches unique text embeddings per task."""
+    """`mteb` `AbsEncoder` wrapper that caches unique text embeddings per task."""
 
     def __init__(
         self,
@@ -1787,7 +1788,7 @@ def run_self_test() -> int:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Official Tier-2 MTEB-11 Parity Harness.")
+    parser = argparse.ArgumentParser(description="Custom 11-task MTEB (MTEB-11) parity harness using the official Python mteb package.")
     parser.add_argument("--suite", choices=["mteb11"], default="mteb11")
     parser.add_argument("--tasks", default=None, help="Comma-separated MTEB task names (overrides --suite).")
     parser.add_argument("--smoke", action="store_true", help="Run 2-task smoke subset (STSBenchmark,Banking77Classification).")
@@ -1797,7 +1798,7 @@ def main() -> None:
     parser.add_argument(
         "--backends",
         default="pytorch_bf16,geru",
-        help="Comma-separated backends (pytorch_bf16,pytorch_fp32,geru,llamacpp,llamacpp_q8_0,tei,tei_fp16,vllm,vllm_bf16,vllm_fp16).",
+        help="Comma-separated backends (pytorch_bf16,pytorch_fp32,geru,llamacpp,llamacpp_q8_0,tei,tei_fp16,vllm,vllm_bf16,vllm_fp16,vllm_fp8).",
     )
     parser.add_argument("--torch-device", choices=["auto", "cuda", "cpu"], default="auto")
     parser.add_argument("--torch-batch-size", type=int, default=16)

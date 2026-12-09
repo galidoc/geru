@@ -18,13 +18,13 @@ So far, GERu has been officially validated on Windows and Linux (x86-64) with AM
 - [`Qwen/Qwen3-Embedding-4B`](https://huggingface.co/Qwen/Qwen3-Embedding-4B)
 - [`Qwen/Qwen3-Embedding-8B`](https://huggingface.co/Qwen/Qwen3-Embedding-8B)
 
-If you are using one of these setups and want to run these models, GERu is ready to build and use today. Published parity and benchmark tables below were measured on Linux bare-metal and server hosts, while Windows (x86-64) is verified with the same test and parity suite. Other platforms, CPUs, GPUs, and workloads are not officially supported at this stage. Before 1.0, CLI flags, library APIs, and the `.geru` container format may still change as development continues, and we will do our best to document any breaking changes clearly in the [changelog](CHANGELOG.md).
+If you are using one of these setups and want to run these models, GERu is ready to build and use today. Published parity and benchmark tables below were measured on Linux bare-metal and server hosts, while Windows (x86-64) is verified with the same test and parity suite. Other platforms, CPUs, GPUs, and workloads are not officially supported at this stage. Before 1.0, CLI flags, library APIs, and the [`.geru` container format](docs/geru-format.md) may still change as development continues, and we will do our best to document any breaking changes clearly in the [changelog](CHANGELOG.md).
 
 ## Parity
 
 GERu is not trying to trade away accuracy or aggressively compress models just to make them easier to compute. The goal is to run models faster and more efficiently while staying as close as possible to the original released models, both in embedding similarity and real-world retrieval quality.
 
-The table below checks GERu `0.1.0` on CPU (AMD AVX-512) against the original PyTorch `BF16` models across 451 direct verification prompts (showing mean ± SD cosine similarity) and a custom unweighted 11-task MTEB subset across 7 categories (not a full leaderboard score).
+The table below checks GERu `0.1.0` on CPU (AMD AVX-512) against the original PyTorch `BF16` models across 451 direct verification prompts (showing mean ± SD cosine similarity) and a custom unweighted 11-task MTEB subset (`MTEB-11`) across 7 categories (not a full leaderboard score).
 
 | Model | Runtime | Precision | Cosine vs. BF16 | MTEB-11 | Delta vs. BF16 |
 | :--- | :--- | :---: | :---: | :---: | :---: |
@@ -35,7 +35,7 @@ The table below checks GERu `0.1.0` on CPU (AMD AVX-512) against the original Py
 | Qwen3-Embedding-8B | PyTorch | BF16 | 1.000000 | 73.74 | - |
 |  | GERu | INT8 | 0.999381 ± 0.000259 | 73.99 | +0.25 |
 
-Across all three models, GERu matched HuggingFace tokenization 100%, retrieved every text as its own top match against the PyTorch reference index, and produced identical vectors when streaming layers under a memory limit (`--max-ram-mb`). See the full [Parity Methodology & Verification](docs/PARITY.md) report for per-task MTEB breakdowns, GPU multi-runtime parity (HuggingFace Text Embeddings Inference `TEI`, `vLLM`, and `llama.cpp`), and cross-index retrieval.
+Across all three models, GERu matched HuggingFace tokenization 100%, retrieved every text as its own top match against the PyTorch reference index, and produced identical vectors on the 6-text anchor slice when streaming layers under a memory limit (`--max-ram-mb`). See the full [Parity Methodology & Verification](docs/PARITY.md) report for per-task MTEB breakdowns, GPU multi-runtime parity (HuggingFace Text Embeddings Inference `TEI`, `vLLM`, and `llama.cpp`), and cross-index retrieval.
 
 ## Benchmarks
 
@@ -104,15 +104,6 @@ These are the main areas planned beyond the current pre-release, with no fixed t
 - **Broader GPU support:** Wider CUDA support alongside Vulkan and Apple Metal backends, with per-architecture compute kernel tuning and validation across real GPUs and drivers.
 - **Native language bindings:** In-process bindings for Python, Node.js, and Go built on `geru_rt`, so applications can call GERu directly in memory instead of spawning CLI processes or running a separate server.
 - **Local HTTP server:** An OpenAI-compatible `/v1/embeddings` endpoint for drop-in use with existing tools and apps.
-
-## Documentation
-
-- [Changelog](CHANGELOG.md)
-- [Container Format Specification](docs/geru-format.md)
-- [Parity Methodology & Verification](docs/PARITY.md)
-- [CPU Benchmarks](docs/BENCHMARKS_CPU.md)
-- [GPU Benchmarks](docs/BENCHMARKS_GPU.md)
-- [Benchmark Harness](benchmarks/README.md)
 
 ## License
 
