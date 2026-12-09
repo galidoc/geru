@@ -1,6 +1,6 @@
 # GERu
 
-GERu is a standalone, local-first runtime built specifically for modern embedding models. It focuses on making these models faster and more practical without needing dedicated GPUs, while also supporting GPUs when available and letting you set memory limits so models larger than your available RAM or VRAM can still run.
+**Galidoc Embedding Runtime (GERu)** is a standalone, local-first runtime built specifically for modern open embedding models. It focuses on making these models faster and more practical without needing dedicated GPUs, while also supporting GPUs when available and letting you set memory limits so models larger than your available RAM or VRAM can still run.
 
 ## Why GERu?
 
