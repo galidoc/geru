@@ -1,6 +1,6 @@
 """Run full 5-pillar direct cross-runtime parity against the PyTorch BF16 golden oracle.
 
-Evaluates all N=451 prompts from `benchmarks/.cache/oracle/<model>/suite_spec.json`
+Runs all N=451 prompts from `benchmarks/.cache/oracle/<model>/suite_spec.json`
 and `oracle_bf16.f32` across CPU (`geru_cpu`, `llamacpp_cpu`) and GPU (`geru_cuda`,
 `llamacpp_cuda`, `tei_gpu`, `vllm_offline_gpu`, `vllm_gpu`) runtimes, evaluating each runtime on:
   - Pillar 1: Tokenizer Exact Match (451/451 overall + 36/36 adversarial edge cases;

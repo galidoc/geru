@@ -35,7 +35,7 @@ The table below checks GERu `0.1.0` on CPU (AMD AVX-512) against the original Py
 | Qwen3-Embedding-8B | PyTorch | BF16 | 1.000000 | 73.74 | - |
 |  | GERu | INT8 | 0.999381 ± 0.000259 | 73.99 | +0.25 |
 
-Across all three models, GERu matched HuggingFace tokenization 100%, retrieved every text as its own top match against the PyTorch reference index, and produced identical vectors on the 6-text anchor slice when streaming layers under a memory limit (`--max-ram-mb`). See the full [Parity Methodology & Verification](docs/PARITY.md) report for per-task MTEB breakdowns, GPU multi-runtime parity (HuggingFace Text Embeddings Inference `TEI`, `vLLM`, and `llama.cpp`), and cross-index retrieval.
+Across all three models, GERu matched HuggingFace tokenization 100%, retrieved every text as its own top match against the PyTorch reference index, and produced identical vectors across 6 fixed reference texts when streaming layers under a memory limit (`--max-ram-mb`). See the full [Parity Methodology & Verification](docs/PARITY.md) report for per-task MTEB breakdowns, GPU multi-runtime parity (HuggingFace Text Embeddings Inference `TEI`, `vLLM`, and `llama.cpp`), and cross-index retrieval.
 
 ## Benchmarks
 
