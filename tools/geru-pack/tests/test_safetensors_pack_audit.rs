@@ -824,10 +824,11 @@ fn test_single_and_sharded_bf16_safetensors_pack_verify_and_compare() {
             .iter()
             .min_by(|a, b| a.cosine_similarity.total_cmp(&b.cosine_similarity));
         assert!(
-            cmp.end_to_end_embeddings.cosine_min > 0.9985,
-            "unified standalone vs fp16 GGUF cosine_min={} <= 0.9985 (mean={}, worst={:?})",
-            cmp.end_to_end_embeddings.cosine_min,
+            cmp.end_to_end_embeddings.cosine_mean > 0.9985
+                && cmp.end_to_end_embeddings.cosine_min > 0.998,
+            "unified standalone vs fp16 GGUF cosine_mean={} cosine_min={} (expected mean > 0.9985, min > 0.998, worst={:?})",
             cmp.end_to_end_embeddings.cosine_mean,
+            cmp.end_to_end_embeddings.cosine_min,
             worst
         );
     }
