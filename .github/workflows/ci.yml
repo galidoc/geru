@@ -1,0 +1,49 @@
+name: Cross-OS CPU & Shader Manifest CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  shader-manifest:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Verify SPIR-V SHA256SUMS manifest
+        run: python tools/compile_shaders.py --verify
+
+  cross-os-cpu:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Cargo check (workspace and no-default-features)
+        shell: bash
+        run: |
+          cargo check --workspace --all-targets
+          cargo check --no-default-features
+      - name: CPU, format, pack, tokenizer, and security test suites
+        shell: bash
+        run: |
+          cargo test -p geru-format
+          cargo test -p geru-pack
+          cargo test --test test_tokenizer
+          cargo test --test test_container_security
+          cargo test --test test_security_fuzz_boundary
+          cargo test --test test_engine
+          cargo test --test test_c_api
+          cargo test --test test_standalone_geru
+          if [ -f tools/geru-server/Cargo.toml ]; then cargo test -p geru-server; fi
