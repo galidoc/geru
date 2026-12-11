@@ -1,0 +1,104 @@
+name: Release Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            archive_ext: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive_ext: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --bin geru --lib
+          cargo build --release -p geru-pack --bin geru-pack
+          if [ -f tools/geru-server/Cargo.toml ]; then cargo build --release -p geru-server --bin geru-server; fi
+      - name: Package release archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${GITHUB_REF_NAME//\//-}-${GITHUB_SHA::7}"
+          fi
+          ARCHIVE_NAME="geru-${TAG}-${{ matrix.target }}.${{ matrix.archive_ext }}"
+          rm -rf staging dist
+          mkdir -p staging dist
+          cp LICENSE README.md staging/
+          if [[ "${{ matrix.target }}" == *windows* ]]; then
+            cp target/release/geru.exe target/release/geru-pack.exe target/release/geru_rt.dll staging/
+            if [ -f target/release/geru-server.exe ]; then
+              cp target/release/geru-server.exe staging/
+            fi
+            powershell.exe -NoProfile -Command "Compress-Archive -Path 'staging\*' -DestinationPath 'dist/${ARCHIVE_NAME}' -Force"
+          else
+            cp target/release/geru target/release/geru-pack target/release/libgeru_rt.so staging/
+            if [ -f target/release/geru-server ]; then
+              cp target/release/geru-server staging/
+            fi
+            tar -C staging -czf "dist/${ARCHIVE_NAME}" .
+          fi
+          ls -lh "dist/${ARCHIVE_NAME}"
+      - name: Upload release archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish-release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download release archives
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-artifacts
+          sha256sum geru-*.tar.gz geru-*.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Upload SHA256SUMS.txt artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-checksums
+          path: release-artifacts/SHA256SUMS.txt
+          if-no-files-found: error
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-artifacts/geru-*.tar.gz
+            release-artifacts/geru-*.zip
+            release-artifacts/SHA256SUMS.txt
+          generate_release_notes: true
