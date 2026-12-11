@@ -4,6 +4,16 @@ Notable changes to GERu are recorded here. This project follows [Semantic Versio
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-12
+
+### Added
+
+- Tagged release workflow that builds Linux and Windows binaries (`geru`, `geru-pack`, and `geru_rt`) and publishes `SHA256SUMS.txt` checksums.
+
+### Changed
+
+- Updated CI matrix to target Linux and Windows with kernel tests and aligned VNNI pack audit checks.
+
 ## [0.1.1] - 2026-12-11
 
 ### Added
@@ -25,6 +35,7 @@ Initial public pre-release.
 - `geru-pack` offline tool for converting local HuggingFace model directories into `.geru` files, along with `inspect`, `verify`, and `compare` commands.
 - Validated support on Windows and Linux (x86-64) with AMD AVX-512 CPUs and NVIDIA CUDA (RTX 4090, using a standard NVIDIA driver with no CUDA Toolkit needed to build) across `microsoft/harrier-oss-v1-0.6b`, `Qwen/Qwen3-Embedding-4B`, and `Qwen/Qwen3-Embedding-8B`.
 
-[Unreleased]: https://github.com/galidoc/geru/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/galidoc/geru/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/galidoc/geru/releases/tag/v0.1.2
 [0.1.1]: https://github.com/galidoc/geru/releases/tag/v0.1.1
 [0.1.0]: https://github.com/galidoc/geru/releases/tag/v0.1.0
