@@ -39,7 +39,7 @@ pub enum GeruErrorCode {
     InvalidInput = -4,
 }
 
-static VERSION_C_STR: &[u8] = b"0.1.3\0";
+static VERSION_C_STR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 static BACKEND_CPU_C_STR: &[u8] = b"CPU\0";
 static BACKEND_CUDA_C_STR: &[u8] = b"CUDA\0";
 static BACKEND_VULKAN_C_STR: &[u8] = b"Vulkan\0";

@@ -2,9 +2,12 @@
 members = ["crates/geru-format", "tools/geru-pack"]
 resolver = "2"
 
+[workspace.package]
+version = "0.1.3"
+
 [package]
 name = "geru"
-version = "0.1.3"
+version.workspace = true
 edition = "2021"
 authors = ["Irsyad Aminuddin"]
 license = "MPL-2.0"

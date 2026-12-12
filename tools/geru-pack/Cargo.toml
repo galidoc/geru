@@ -1,6 +1,6 @@
 [package]
 name = "geru-pack"
-version = "0.1.3"
+version.workspace = true
 edition = "2021"
 authors = ["Irsyad Aminuddin"]
 license = "MPL-2.0"
