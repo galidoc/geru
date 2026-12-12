@@ -1,7 +1,7 @@
 //! # Integration Tests for C-ABI Foreign Function Interface (FFI)
 //!
 //! Validates:
-//! 1. `geru_version` returns valid null-terminated UTF-8 string `"0.1.2"`.
+//! 1. `geru_version` returns valid null-terminated UTF-8 string `"0.1.3"`.
 //! 2. `geru_error_message` returns valid human-readable diagnostic messages.
 //! 3. `geru_compute_rerank_score` calculates calibrated probabilities across FFI.
 //! 4. `geru_cosine_similarity` calculates SIMD dot products and handles null pointers gracefully.
@@ -29,7 +29,7 @@ fn test_c_api_version_and_diagnostics() {
 
     let c_str = unsafe { CStr::from_ptr(ver_ptr) };
     let ver_str = c_str.to_str().expect("Valid UTF-8 version");
-    assert_eq!(ver_str, "0.1.2");
+    assert_eq!(ver_str, "0.1.3");
 
     // Test error messages
     let msg_success = unsafe { CStr::from_ptr(geru_error_message(GERU_SUCCESS)) };

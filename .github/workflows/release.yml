@@ -28,13 +28,29 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
       - name: Build release binaries
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --release --bin geru --lib
-          cargo build --release -p geru-pack --bin geru-pack
+          python tools/build_release.py
           if [ -f tools/geru-server/Cargo.toml ]; then cargo build --release -p geru-server --bin geru-server; fi
+      - name: Smoke test release binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ matrix.target }}" == *windows* ]]; then
+            GERU_BIN="target/release/geru.exe"
+            PACK_BIN="target/release/geru-pack.exe"
+          else
+            GERU_BIN="target/release/geru"
+            PACK_BIN="target/release/geru-pack"
+          fi
+          "${GERU_BIN}" --version
+          "${PACK_BIN}" --version
+          python -c "import json, subprocess, sys; res = subprocess.run([sys.argv[1], '--doctor', '--self-test', '--device', 'cpu', '--json'], capture_output=True, text=True); assert res.returncode in (0, 2), (res.returncode, res.stderr, res.stdout); data = json.loads(res.stdout); assert data['self_test']['requested'] is True and data['self_test']['passed'] is True, data['self_test']; assert data['errors'] == [], data['errors']; print('Doctor self-test passed:', res.returncode)" "${GERU_BIN}"
       - name: Package release archive
         shell: bash
         run: |
@@ -74,6 +90,8 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Download release archives
         uses: actions/download-artifact@v4
@@ -93,6 +111,14 @@ jobs:
           name: release-checksums
           path: release-artifacts/SHA256SUMS.txt
           if-no-files-found: error
+      - name: Attest build provenance
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-artifacts/geru-*.tar.gz
+            release-artifacts/geru-*.zip
+            release-artifacts/SHA256SUMS.txt
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2

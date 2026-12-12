@@ -71,29 +71,41 @@ See the full [CPU Benchmarks](docs/BENCHMARKS_CPU.md) report for the complete me
 
 ## Quick Start
 
-Pre-built binaries for Windows and Linux (x86-64) will be available on GitHub Releases soon. Until then, building from source requires a Rust toolchain (`cargo`) and a locally downloaded HuggingFace model directory for one of the models above. Running on an NVIDIA GPU only requires a standard NVIDIA driver; no CUDA Toolkit is needed to build.
+Pre-built archives for Windows and Linux (x86-64) are available on [GitHub Releases](https://github.com/galidoc/geru/releases), containing `geru`, `geru-pack`, the `geru_rt` shared library, and `SHA256SUMS.txt`.
+
+Pre-built x86-64 binaries require a CPU with AVX2, FMA, and F16C support, and running on an NVIDIA GPU only requires a standard NVIDIA driver. Windows binaries are currently unsigned (so Windows SmartScreen may show a warning on first run) and use the standard Microsoft Visual C++ runtime.
+
+After extracting an archive (on Windows, use `geru.exe` and `geru-pack.exe`), you can verify your machine immediately with `--doctor --self-test`. Running embeddings requires a locally downloaded HuggingFace model directory for one of the supported models listed above.
+
+```bash
+# Check your system and run a quick built-in self-test
+./geru --doctor --self-test
+
+# Convert a locally downloaded HuggingFace model directory into a standalone .geru file
+./geru-pack convert <hf-model-dir> -o model.geru
+
+# Run an embedding and print the full vector as JSON
+./geru --model model.geru --prompt "Hello world" --json
+
+# Run on CPU with an explicit RAM limit (in MiB)
+./geru --model model.geru --prompt "Hello world" --device cpu --max-ram-mb 2048 --json
+
+# Run on GPU with an explicit VRAM limit (in MiB)
+./geru --model model.geru --prompt "Hello world" --device gpu --max-vram-mb 4096 --json
+```
+
+Run `./geru --help` (or `geru.exe --help` on Windows) to see all available CLI options.
+
+### Building from source
+
+Building from source requires a Rust toolchain (`cargo`); no CUDA Toolkit is needed to build GPU support.
 
 ```bash
 # Build the workspace (CLI, converter, Rust library, and C-compatible shared library)
 cargo build --workspace --release
-
-# Check your system and run a quick built-in self-test
-cargo run --release --bin geru -- --doctor --self-test
-
-# Convert a locally downloaded HuggingFace model directory into a standalone .geru file
-cargo run --release -p geru-pack -- convert <hf-model-dir> -o model.geru
-
-# Run an embedding and print the full vector as JSON
-cargo run --release --bin geru -- --model model.geru --prompt "Hello world" --json
-
-# Run on CPU with an explicit RAM limit (in MiB)
-cargo run --release --bin geru -- --model model.geru --prompt "Hello world" --device cpu --max-ram-mb 2048 --json
-
-# Run on GPU with an explicit VRAM limit (in MiB)
-cargo run --release --bin geru -- --model model.geru --prompt "Hello world" --device gpu --max-vram-mb 4096 --json
 ```
 
-Besides the `geru` CLI, the workspace also builds `geru_rt` as a Rust library and a C-compatible shared library (`cdylib`). Run `cargo run --release --bin geru -- --help` (or `target/release/geru --help`) to see all available CLI options.
+This writes `geru`, `geru-pack`, and `geru_rt` (as both a Rust library and a C-compatible shared library `cdylib`) to `target/release/`.
 
 ## Roadmap
 
