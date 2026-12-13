@@ -395,10 +395,14 @@ unsafe fn hmax512_ps(v: __m512) -> f32 {
 /// - `m_block[i] > m_prev[i]`: `diff = m_prev[i] - m_block[i]`; `alpha = if diff <= -88.0 { 0.0 } else { exp_avx2(diff) }`;
 ///   `d_running[i] *= alpha`, `m_prev[i] = m_block[i]`, `alpha_out[i] = alpha`.
 /// - `m_block[i] <= m_prev[i]`: `alpha_out[i] = 1.0`, `m_prev[i]` unchanged, `d_running[i]` unchanged.
+///
+/// # Safety
+///
+/// Caller ensures AVX2 and FMA target features are enabled at runtime; all `[f32; 8]`
+/// references point to valid 8-element buffers.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[inline]
-// SAFETY: caller ensures AVX2+FMA are available; all `[f32; 8]` references are valid 32-byte buffers.
 pub unsafe fn compute_online_softmax_alpha_8_avx2(
     m_prev: &mut [f32; 8],
     m_block: &[f32; 8],

@@ -367,13 +367,13 @@ unsafe fn preconvert_q_bf16_avx512(
             let q_lo = _mm512_loadu_ps(q.add(i));
             let q_hi = _mm512_loadu_ps(q.add(i + 16));
             let q_bf16 = _mm512_cvtne2ps_pbh(q_hi, q_lo);
-            _mm512_storeu_si512(dst.add(i) as *mut __m512i, std::mem::transmute(q_bf16));
+            _mm512_storeu_si512(dst.add(i) as *mut __m512i, std::mem::transmute::<__m512bh, __m512i>(q_bf16));
             i += 32;
         }
         while i + 16 <= head_dim {
             let q_lo = _mm512_loadu_ps(q.add(i));
             let q_bf16 = _mm512_cvtne2ps_pbh(zero, q_lo);
-            _mm512_storeu_si512(dst.add(i) as *mut __m512i, std::mem::transmute(q_bf16));
+            _mm512_storeu_si512(dst.add(i) as *mut __m512i, std::mem::transmute::<__m512bh, __m512i>(q_bf16));
             i += 16;
         }
     }
@@ -412,27 +412,27 @@ unsafe fn compute_preconverted_q_bf16_1k_scores_avx512(
             let k_lo = _mm512_loadu_ps(k.add(i));
             let k_hi = _mm512_loadu_ps(k.add(i + 16));
             let k_bf16 = _mm512_cvtne2ps_pbh(k_hi, k_lo);
-            sum0 = _mm512_dpbf16_ps(sum0, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[0].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum1 = _mm512_dpbf16_ps(sum1, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[1].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum2 = _mm512_dpbf16_ps(sum2, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[2].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum3 = _mm512_dpbf16_ps(sum3, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[3].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum4 = _mm512_dpbf16_ps(sum4, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[4].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum5 = _mm512_dpbf16_ps(sum5, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[5].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum6 = _mm512_dpbf16_ps(sum6, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[6].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum7 = _mm512_dpbf16_ps(sum7, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[7].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum0 = _mm512_dpbf16_ps(sum0, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[0].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum1 = _mm512_dpbf16_ps(sum1, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[1].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum2 = _mm512_dpbf16_ps(sum2, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[2].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum3 = _mm512_dpbf16_ps(sum3, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[3].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum4 = _mm512_dpbf16_ps(sum4, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[4].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum5 = _mm512_dpbf16_ps(sum5, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[5].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum6 = _mm512_dpbf16_ps(sum6, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[6].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum7 = _mm512_dpbf16_ps(sum7, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[7].as_ptr().add(i) as *const __m512i)), k_bf16);
             i += 32;
         }
         while i + 16 <= n {
             let k_lo = _mm512_loadu_ps(k.add(i));
             let k_bf16 = _mm512_cvtne2ps_pbh(zero, k_lo);
-            sum0 = _mm512_dpbf16_ps(sum0, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[0].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum1 = _mm512_dpbf16_ps(sum1, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[1].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum2 = _mm512_dpbf16_ps(sum2, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[2].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum3 = _mm512_dpbf16_ps(sum3, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[3].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum4 = _mm512_dpbf16_ps(sum4, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[4].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum5 = _mm512_dpbf16_ps(sum5, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[5].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum6 = _mm512_dpbf16_ps(sum6, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[6].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum7 = _mm512_dpbf16_ps(sum7, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[7].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum0 = _mm512_dpbf16_ps(sum0, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[0].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum1 = _mm512_dpbf16_ps(sum1, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[1].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum2 = _mm512_dpbf16_ps(sum2, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[2].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum3 = _mm512_dpbf16_ps(sum3, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[3].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum4 = _mm512_dpbf16_ps(sum4, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[4].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum5 = _mm512_dpbf16_ps(sum5, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[5].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum6 = _mm512_dpbf16_ps(sum6, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[6].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum7 = _mm512_dpbf16_ps(sum7, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[7].as_ptr().add(i) as *const __m512i)), k_bf16);
             i += 16;
         }
         let mut s = [
@@ -468,19 +468,19 @@ unsafe fn compute_preconverted_q_bf16_1k_scores_avx512(
             let k_lo = _mm512_loadu_ps(k.add(i));
             let k_hi = _mm512_loadu_ps(k.add(i + 16));
             let k_bf16 = _mm512_cvtne2ps_pbh(k_hi, k_lo);
-            sum0 = _mm512_dpbf16_ps(sum0, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[0].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum1 = _mm512_dpbf16_ps(sum1, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[1].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum2 = _mm512_dpbf16_ps(sum2, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[2].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum3 = _mm512_dpbf16_ps(sum3, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[3].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum0 = _mm512_dpbf16_ps(sum0, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[0].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum1 = _mm512_dpbf16_ps(sum1, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[1].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum2 = _mm512_dpbf16_ps(sum2, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[2].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum3 = _mm512_dpbf16_ps(sum3, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[3].as_ptr().add(i) as *const __m512i)), k_bf16);
             i += 32;
         }
         while i + 16 <= n {
             let k_lo = _mm512_loadu_ps(k.add(i));
             let k_bf16 = _mm512_cvtne2ps_pbh(zero, k_lo);
-            sum0 = _mm512_dpbf16_ps(sum0, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[0].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum1 = _mm512_dpbf16_ps(sum1, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[1].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum2 = _mm512_dpbf16_ps(sum2, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[2].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum3 = _mm512_dpbf16_ps(sum3, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[3].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum0 = _mm512_dpbf16_ps(sum0, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[0].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum1 = _mm512_dpbf16_ps(sum1, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[1].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum2 = _mm512_dpbf16_ps(sum2, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[2].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum3 = _mm512_dpbf16_ps(sum3, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[3].as_ptr().add(i) as *const __m512i)), k_bf16);
             i += 16;
         }
         let mut s = [
@@ -514,23 +514,23 @@ unsafe fn compute_preconverted_q_bf16_1k_scores_avx512(
             let k_lo = _mm512_loadu_ps(k.add(i));
             let k_hi = _mm512_loadu_ps(k.add(i + 16));
             let k_bf16 = _mm512_cvtne2ps_pbh(k_hi, k_lo);
-            sum0 = _mm512_dpbf16_ps(sum0, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[0].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum1 = _mm512_dpbf16_ps(sum1, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[1].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum2 = _mm512_dpbf16_ps(sum2, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[2].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum3 = _mm512_dpbf16_ps(sum3, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[3].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum4 = _mm512_dpbf16_ps(sum4, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[4].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum5 = _mm512_dpbf16_ps(sum5, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[5].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum0 = _mm512_dpbf16_ps(sum0, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[0].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum1 = _mm512_dpbf16_ps(sum1, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[1].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum2 = _mm512_dpbf16_ps(sum2, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[2].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum3 = _mm512_dpbf16_ps(sum3, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[3].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum4 = _mm512_dpbf16_ps(sum4, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[4].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum5 = _mm512_dpbf16_ps(sum5, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[5].as_ptr().add(i) as *const __m512i)), k_bf16);
             i += 32;
         }
         while i + 16 <= n {
             let k_lo = _mm512_loadu_ps(k.add(i));
             let k_bf16 = _mm512_cvtne2ps_pbh(zero, k_lo);
-            sum0 = _mm512_dpbf16_ps(sum0, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[0].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum1 = _mm512_dpbf16_ps(sum1, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[1].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum2 = _mm512_dpbf16_ps(sum2, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[2].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum3 = _mm512_dpbf16_ps(sum3, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[3].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum4 = _mm512_dpbf16_ps(sum4, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[4].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum5 = _mm512_dpbf16_ps(sum5, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[5].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum0 = _mm512_dpbf16_ps(sum0, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[0].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum1 = _mm512_dpbf16_ps(sum1, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[1].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum2 = _mm512_dpbf16_ps(sum2, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[2].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum3 = _mm512_dpbf16_ps(sum3, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[3].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum4 = _mm512_dpbf16_ps(sum4, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[4].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum5 = _mm512_dpbf16_ps(sum5, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[5].as_ptr().add(i) as *const __m512i)), k_bf16);
             i += 16;
         }
         let mut s = [
@@ -562,15 +562,15 @@ unsafe fn compute_preconverted_q_bf16_1k_scores_avx512(
             let k_lo = _mm512_loadu_ps(k.add(i));
             let k_hi = _mm512_loadu_ps(k.add(i + 16));
             let k_bf16 = _mm512_cvtne2ps_pbh(k_hi, k_lo);
-            sum0 = _mm512_dpbf16_ps(sum0, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[0].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum1 = _mm512_dpbf16_ps(sum1, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[1].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum0 = _mm512_dpbf16_ps(sum0, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[0].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum1 = _mm512_dpbf16_ps(sum1, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[1].as_ptr().add(i) as *const __m512i)), k_bf16);
             i += 32;
         }
         while i + 16 <= n {
             let k_lo = _mm512_loadu_ps(k.add(i));
             let k_bf16 = _mm512_cvtne2ps_pbh(zero, k_lo);
-            sum0 = _mm512_dpbf16_ps(sum0, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[0].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum1 = _mm512_dpbf16_ps(sum1, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[1].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum0 = _mm512_dpbf16_ps(sum0, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[0].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum1 = _mm512_dpbf16_ps(sum1, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[1].as_ptr().add(i) as *const __m512i)), k_bf16);
             i += 16;
         }
         let mut s = [
@@ -595,13 +595,13 @@ unsafe fn compute_preconverted_q_bf16_1k_scores_avx512(
             let k_lo = _mm512_loadu_ps(k.add(i));
             let k_hi = _mm512_loadu_ps(k.add(i + 16));
             let k_bf16 = _mm512_cvtne2ps_pbh(k_hi, k_lo);
-            sum = _mm512_dpbf16_ps(sum, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[m].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum = _mm512_dpbf16_ps(sum, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[m].as_ptr().add(i) as *const __m512i)), k_bf16);
             i += 32;
         }
         while i + 16 <= n {
             let k_lo = _mm512_loadu_ps(k.add(i));
             let k_bf16 = _mm512_cvtne2ps_pbh(zero, k_lo);
-            sum = _mm512_dpbf16_ps(sum, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[m].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum = _mm512_dpbf16_ps(sum, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[m].as_ptr().add(i) as *const __m512i)), k_bf16);
             i += 16;
         }
         let mut s = hsum512_ps(sum);
@@ -642,27 +642,27 @@ unsafe fn score_1k_avx512bf16_pre_br<const BR: usize>(
             let k_lo = _mm512_loadu_ps(k.add(i));
             let k_hi = _mm512_loadu_ps(k.add(i + 16));
             let k_bf16 = _mm512_cvtne2ps_pbh(k_hi, k_lo);
-            sum0 = _mm512_dpbf16_ps(sum0, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[0].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum1 = _mm512_dpbf16_ps(sum1, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[1].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum2 = _mm512_dpbf16_ps(sum2, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[2].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum3 = _mm512_dpbf16_ps(sum3, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[3].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum4 = _mm512_dpbf16_ps(sum4, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[4].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum5 = _mm512_dpbf16_ps(sum5, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[5].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum6 = _mm512_dpbf16_ps(sum6, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[6].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum7 = _mm512_dpbf16_ps(sum7, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[7].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum0 = _mm512_dpbf16_ps(sum0, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[0].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum1 = _mm512_dpbf16_ps(sum1, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[1].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum2 = _mm512_dpbf16_ps(sum2, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[2].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum3 = _mm512_dpbf16_ps(sum3, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[3].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum4 = _mm512_dpbf16_ps(sum4, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[4].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum5 = _mm512_dpbf16_ps(sum5, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[5].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum6 = _mm512_dpbf16_ps(sum6, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[6].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum7 = _mm512_dpbf16_ps(sum7, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[7].as_ptr().add(i) as *const __m512i)), k_bf16);
             i += 32;
         }
         while i + 16 <= n {
             let k_lo = _mm512_loadu_ps(k.add(i));
             let k_bf16 = _mm512_cvtne2ps_pbh(zero, k_lo);
-            sum0 = _mm512_dpbf16_ps(sum0, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[0].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum1 = _mm512_dpbf16_ps(sum1, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[1].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum2 = _mm512_dpbf16_ps(sum2, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[2].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum3 = _mm512_dpbf16_ps(sum3, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[3].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum4 = _mm512_dpbf16_ps(sum4, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[4].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum5 = _mm512_dpbf16_ps(sum5, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[5].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum6 = _mm512_dpbf16_ps(sum6, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[6].as_ptr().add(i) as *const __m512i)), k_bf16);
-            sum7 = _mm512_dpbf16_ps(sum7, std::mem::transmute(_mm512_loadu_si512(q_bf16_buf[7].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum0 = _mm512_dpbf16_ps(sum0, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[0].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum1 = _mm512_dpbf16_ps(sum1, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[1].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum2 = _mm512_dpbf16_ps(sum2, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[2].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum3 = _mm512_dpbf16_ps(sum3, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[3].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum4 = _mm512_dpbf16_ps(sum4, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[4].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum5 = _mm512_dpbf16_ps(sum5, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[5].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum6 = _mm512_dpbf16_ps(sum6, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[6].as_ptr().add(i) as *const __m512i)), k_bf16);
+            sum7 = _mm512_dpbf16_ps(sum7, std::mem::transmute::<__m512i, __m512bh>(_mm512_loadu_si512(q_bf16_buf[7].as_ptr().add(i) as *const __m512i)), k_bf16);
             i += 16;
         }
         let mut s = [

@@ -2236,15 +2236,15 @@ pub unsafe fn rope_norm_pack_q_bf16_128_span_avx512(
                 let r1_0 = _mm512_fmadd_ps(x0_0, s0, _mm512_mul_ps(x1_0, c0));
                 let r0_1 = _mm512_fmsub_ps(x0_1, c1, _mm512_mul_ps(x1_1, s1));
                 let r1_1 = _mm512_fmadd_ps(x0_1, s1, _mm512_mul_ps(x1_1, c1));
-                _mm512_storeu_si512(dst.add(0) as *mut __m512i, std::mem::transmute(_mm512_cvtne2ps_pbh(r0_1, r0_0)));
-                _mm512_storeu_si512(dst.add(64) as *mut __m512i, std::mem::transmute(_mm512_cvtne2ps_pbh(r1_1, r1_0)));
+                _mm512_storeu_si512(dst.add(0) as *mut __m512i, std::mem::transmute::<__m512bh, __m512i>(_mm512_cvtne2ps_pbh(r0_1, r0_0)));
+                _mm512_storeu_si512(dst.add(64) as *mut __m512i, std::mem::transmute::<__m512bh, __m512i>(_mm512_cvtne2ps_pbh(r1_1, r1_0)));
 
                 let r0_2 = _mm512_fmsub_ps(x0_2, c2, _mm512_mul_ps(x1_2, s2));
                 let r1_2 = _mm512_fmadd_ps(x0_2, s2, _mm512_mul_ps(x1_2, c2));
                 let r0_3 = _mm512_fmsub_ps(x0_3, c3, _mm512_mul_ps(x1_3, s3));
                 let r1_3 = _mm512_fmadd_ps(x0_3, s3, _mm512_mul_ps(x1_3, c3));
-                _mm512_storeu_si512(dst.add(32) as *mut __m512i, std::mem::transmute(_mm512_cvtne2ps_pbh(r0_3, r0_2)));
-                _mm512_storeu_si512(dst.add(96) as *mut __m512i, std::mem::transmute(_mm512_cvtne2ps_pbh(r1_3, r1_2)));
+                _mm512_storeu_si512(dst.add(32) as *mut __m512i, std::mem::transmute::<__m512bh, __m512i>(_mm512_cvtne2ps_pbh(r0_3, r0_2)));
+                _mm512_storeu_si512(dst.add(96) as *mut __m512i, std::mem::transmute::<__m512bh, __m512i>(_mm512_cvtne2ps_pbh(r1_3, r1_2)));
             }
         }
     } else {
@@ -2277,15 +2277,15 @@ pub unsafe fn rope_norm_pack_q_bf16_128_span_avx512(
                 let r1_0 = _mm512_fmadd_ps(x0_0, s0, _mm512_mul_ps(x1_0, c0));
                 let r0_1 = _mm512_fmsub_ps(x0_1, c1, _mm512_mul_ps(x1_1, s1));
                 let r1_1 = _mm512_fmadd_ps(x0_1, s1, _mm512_mul_ps(x1_1, c1));
-                _mm512_storeu_si512(dst.add(0) as *mut __m512i, std::mem::transmute(_mm512_cvtne2ps_pbh(r0_1, r0_0)));
-                _mm512_storeu_si512(dst.add(64) as *mut __m512i, std::mem::transmute(_mm512_cvtne2ps_pbh(r1_1, r1_0)));
+                _mm512_storeu_si512(dst.add(0) as *mut __m512i, std::mem::transmute::<__m512bh, __m512i>(_mm512_cvtne2ps_pbh(r0_1, r0_0)));
+                _mm512_storeu_si512(dst.add(64) as *mut __m512i, std::mem::transmute::<__m512bh, __m512i>(_mm512_cvtne2ps_pbh(r1_1, r1_0)));
 
                 let r0_2 = _mm512_fmsub_ps(x0_2, c2, _mm512_mul_ps(x1_2, s2));
                 let r1_2 = _mm512_fmadd_ps(x0_2, s2, _mm512_mul_ps(x1_2, c2));
                 let r0_3 = _mm512_fmsub_ps(x0_3, c3, _mm512_mul_ps(x1_3, s3));
                 let r1_3 = _mm512_fmadd_ps(x0_3, s3, _mm512_mul_ps(x1_3, c3));
-                _mm512_storeu_si512(dst.add(32) as *mut __m512i, std::mem::transmute(_mm512_cvtne2ps_pbh(r0_3, r0_2)));
-                _mm512_storeu_si512(dst.add(96) as *mut __m512i, std::mem::transmute(_mm512_cvtne2ps_pbh(r1_3, r1_2)));
+                _mm512_storeu_si512(dst.add(32) as *mut __m512i, std::mem::transmute::<__m512bh, __m512i>(_mm512_cvtne2ps_pbh(r0_3, r0_2)));
+                _mm512_storeu_si512(dst.add(96) as *mut __m512i, std::mem::transmute::<__m512bh, __m512i>(_mm512_cvtne2ps_pbh(r1_3, r1_2)));
             }
         }
     }
@@ -2371,15 +2371,15 @@ pub unsafe fn rope_norm_pack_kv_hm_bf16_f32_128_span_avx512(
                 let r1_0 = _mm512_fmadd_ps(x0_0, s0, _mm512_mul_ps(x1_0, c0));
                 let r0_1 = _mm512_fmsub_ps(x0_1, c1, _mm512_mul_ps(x1_1, s1));
                 let r1_1 = _mm512_fmadd_ps(x0_1, s1, _mm512_mul_ps(x1_1, c1));
-                _mm512_storeu_si512(k_dst.add(0) as *mut __m512i, std::mem::transmute(_mm512_cvtne2ps_pbh(r0_1, r0_0)));
-                _mm512_storeu_si512(k_dst.add(64) as *mut __m512i, std::mem::transmute(_mm512_cvtne2ps_pbh(r1_1, r1_0)));
+                _mm512_storeu_si512(k_dst.add(0) as *mut __m512i, std::mem::transmute::<__m512bh, __m512i>(_mm512_cvtne2ps_pbh(r0_1, r0_0)));
+                _mm512_storeu_si512(k_dst.add(64) as *mut __m512i, std::mem::transmute::<__m512bh, __m512i>(_mm512_cvtne2ps_pbh(r1_1, r1_0)));
 
                 let r0_2 = _mm512_fmsub_ps(x0_2, c2, _mm512_mul_ps(x1_2, s2));
                 let r1_2 = _mm512_fmadd_ps(x0_2, s2, _mm512_mul_ps(x1_2, c2));
                 let r0_3 = _mm512_fmsub_ps(x0_3, c3, _mm512_mul_ps(x1_3, s3));
                 let r1_3 = _mm512_fmadd_ps(x0_3, s3, _mm512_mul_ps(x1_3, c3));
-                _mm512_storeu_si512(k_dst.add(32) as *mut __m512i, std::mem::transmute(_mm512_cvtne2ps_pbh(r0_3, r0_2)));
-                _mm512_storeu_si512(k_dst.add(96) as *mut __m512i, std::mem::transmute(_mm512_cvtne2ps_pbh(r1_3, r1_2)));
+                _mm512_storeu_si512(k_dst.add(32) as *mut __m512i, std::mem::transmute::<__m512bh, __m512i>(_mm512_cvtne2ps_pbh(r0_3, r0_2)));
+                _mm512_storeu_si512(k_dst.add(96) as *mut __m512i, std::mem::transmute::<__m512bh, __m512i>(_mm512_cvtne2ps_pbh(r1_3, r1_2)));
             }
         }
     } else {
@@ -2412,15 +2412,15 @@ pub unsafe fn rope_norm_pack_kv_hm_bf16_f32_128_span_avx512(
                 let r1_0 = _mm512_fmadd_ps(x0_0, s0, _mm512_mul_ps(x1_0, c0));
                 let r0_1 = _mm512_fmsub_ps(x0_1, c1, _mm512_mul_ps(x1_1, s1));
                 let r1_1 = _mm512_fmadd_ps(x0_1, s1, _mm512_mul_ps(x1_1, c1));
-                _mm512_storeu_si512(k_dst.add(0) as *mut __m512i, std::mem::transmute(_mm512_cvtne2ps_pbh(r0_1, r0_0)));
-                _mm512_storeu_si512(k_dst.add(64) as *mut __m512i, std::mem::transmute(_mm512_cvtne2ps_pbh(r1_1, r1_0)));
+                _mm512_storeu_si512(k_dst.add(0) as *mut __m512i, std::mem::transmute::<__m512bh, __m512i>(_mm512_cvtne2ps_pbh(r0_1, r0_0)));
+                _mm512_storeu_si512(k_dst.add(64) as *mut __m512i, std::mem::transmute::<__m512bh, __m512i>(_mm512_cvtne2ps_pbh(r1_1, r1_0)));
 
                 let r0_2 = _mm512_fmsub_ps(x0_2, c2, _mm512_mul_ps(x1_2, s2));
                 let r1_2 = _mm512_fmadd_ps(x0_2, s2, _mm512_mul_ps(x1_2, c2));
                 let r0_3 = _mm512_fmsub_ps(x0_3, c3, _mm512_mul_ps(x1_3, s3));
                 let r1_3 = _mm512_fmadd_ps(x0_3, s3, _mm512_mul_ps(x1_3, c3));
-                _mm512_storeu_si512(k_dst.add(32) as *mut __m512i, std::mem::transmute(_mm512_cvtne2ps_pbh(r0_3, r0_2)));
-                _mm512_storeu_si512(k_dst.add(96) as *mut __m512i, std::mem::transmute(_mm512_cvtne2ps_pbh(r1_3, r1_2)));
+                _mm512_storeu_si512(k_dst.add(32) as *mut __m512i, std::mem::transmute::<__m512bh, __m512i>(_mm512_cvtne2ps_pbh(r0_3, r0_2)));
+                _mm512_storeu_si512(k_dst.add(96) as *mut __m512i, std::mem::transmute::<__m512bh, __m512i>(_mm512_cvtne2ps_pbh(r1_3, r1_2)));
             }
         }
     }
