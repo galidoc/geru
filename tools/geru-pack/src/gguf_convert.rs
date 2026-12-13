@@ -310,7 +310,7 @@ pub fn convert_gguf_to_standalone_geru_with_options_overwrite(
                         e
                     )
                 })?;
-            let hdr = view.header().clone();
+            let hdr = *view.header();
             let general = geru_format::GeneralMetadataSpec::from_kv_map(view.kv())
                 .map_err(|e| e.to_string())?;
             let text = geru_format::TextModalitySpec::from_kv_map(view.kv())

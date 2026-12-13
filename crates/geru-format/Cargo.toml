@@ -9,3 +9,6 @@ homepage = "https://galidoc.com"
 description = "Zero-dependency standalone multimodal .geru container specification, cryptographic checksums, and zero-trust binary validator"
 
 [dependencies]
+
+[lints]
+workspace = true

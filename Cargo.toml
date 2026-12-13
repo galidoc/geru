@@ -75,7 +75,7 @@ inherits = "release"
 debug = 2
 strip = "none"
 
-[lints.clippy]
+[workspace.lints.clippy]
 too_many_arguments = "allow"
 needless_range_loop = "allow"
 manual_div_ceil = "allow"
@@ -92,3 +92,17 @@ needless_bool = "allow"
 approx_constant = "allow"
 same_item_push = "allow"
 manual_pattern_char_comparison = "allow"
+chunks_exact_to_as_chunks = "allow"
+type_complexity = "allow"
+arc_with_non_send_sync = "allow"
+manual_memcpy = "allow"
+collapsible_if = "allow"
+double_comparisons = "allow"
+if_same_then_else = "allow"
+manual_checked_ops = "allow"
+mut_mutex_lock = "allow"
+unnecessary_unwrap = "allow"
+upper_case_acronyms = "allow"
+
+[lints]
+workspace = true

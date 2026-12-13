@@ -244,7 +244,7 @@ impl GeruHeader {
             ));
         }
         let page_align = u32::from_le_bytes([b[24], b[25], b[26], b[27]]);
-        if !page_align.is_power_of_two() || page_align < DEFAULT_PAGE_ALIGN || page_align > MAX_PAGE_ALIGN {
+        if !page_align.is_power_of_two() || !(DEFAULT_PAGE_ALIGN..=MAX_PAGE_ALIGN).contains(&page_align) {
             return Err(GeruFormatError::InvalidPageAlign(page_align));
         }
 
@@ -2832,13 +2832,13 @@ mod tests {
         )
         .unwrap();
         // Zero-initialized valid payloads (`0` scales are finite!)
-        sw.write_next_tensor("token_embd.weight", &vec![0u8; 4 * 8 * 4])
+        sw.write_next_tensor("token_embd.weight", &[0u8; 4 * 8 * 4])
             .unwrap();
         sw.write_next_tensor("blk.0.attn_norm.weight", &vec![0u8; 64 * 4])
             .unwrap();
-        sw.write_next_tensor("blk.0.attn_q.weight", &vec![0u8; 128 + 4 * 4])
+        sw.write_next_tensor("blk.0.attn_q.weight", &[0u8; 128 + 4 * 4])
             .unwrap();
-        sw.write_next_tensor("blk.1.ffn_gate.weight", &vec![0u8; 128 + 8])
+        sw.write_next_tensor("blk.1.ffn_gate.weight", &[0u8; 128 + 8])
             .unwrap();
         sw.finish().unwrap();
 

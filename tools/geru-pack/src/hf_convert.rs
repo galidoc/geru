@@ -395,7 +395,7 @@ fn hf_col_l2_norms(
         }
         for h in handles {
             let local_ss = h.join().expect("col norm worker panicked");
-            for (dst, src) in col_ss.iter_mut().zip(local_ss.into_iter()) {
+            for (dst, src) in col_ss.iter_mut().zip(local_ss) {
                 *dst += src;
             }
         }
@@ -1613,8 +1613,8 @@ fn extract_hf_model_specs(
     Ok((general, text, extra_text_kv, vision_opt, audio_opt))
 }
 
-/// Extracts exact `TokenizerMetadataSpec` from HF `tokenizer.json` + `tokenizer_config.json`
-/// + `config.json`, matching `convert_hf_to_gguf.py` (`post_processor` TemplateProcessing EOS/BOS,
+/// Extracts exact `TokenizerMetadataSpec` from HF `tokenizer.json`, `tokenizer_config.json`,
+/// and `config.json`, matching `convert_hf_to_gguf.py` (`post_processor` TemplateProcessing EOS/BOS,
 /// both `["a b"]` and `[["a", "b"]]` merge formats, `[PADxxxx]` unused padding, and `token_types`).
 pub fn extract_hf_tokenizer_spec(
     root_dir: &Path,
