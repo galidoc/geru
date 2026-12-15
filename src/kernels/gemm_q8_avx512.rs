@@ -301,9 +301,15 @@ unsafe fn gemm_ukernel_q8_0_q8_1_4r_8t_vnni512_raw_impl<const PF_MODE: u8>(
     ]
 }}
 
+/// AVX-512 VNNI 4-row x 8-token `Q8_0` x `BlockQ8_1Pair` microkernel (`s`-layout).
+///
+/// # Safety
+///
+/// Caller guarantees AVX-512F, AVX-512VNNI, AVX-512BW, AVX-512VL, FMA, and F16C target features
+/// are enabled, `w0_ptr..w3_ptr` each point to valid `Q8_0` row bytes covering `cols` elements,
+/// and `xp0..xp3` each contain at least `cols / 32` `BlockQ8_1Pair` elements.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vnni,avx512bw,avx512vl,fma,f16c")]
-// SAFETY: GEMV ukernel. Row bytes carry whole records of the given type (layout enforced by the record type); `x`/`out` row scratch are caller-sized to the declared row/tile counts; CPU features pinned by the dispatch chain above. Writes are confined to `out` rows `..n_rows` passed in; inputs are read-only.
 pub unsafe fn gemm_ukernel_q8_0_q8_1_4r_8t_vnni512_raw(
     w0_ptr: *const u8,
     w1_ptr: *const u8,
@@ -494,9 +500,14 @@ unsafe fn gemm_ukernel_q8_0_q8_1_4r_8t_vnni512_raw_bcast_impl<const PF_MODE: u8>
 /// s-hoist variant above keeps serving s-layout buffers (rowq8/rowq4 lanes and
 /// the fused-SwiGLU writer). Callers must pair the variant with the buffer's
 /// quantized layout (see `compute_gemm_tile_pairs`' legacy dispatch arm).
+///
+/// # Safety
+///
+/// Caller guarantees AVX-512F, AVX-512VNNI, AVX-512BW, AVX-512VL, FMA, and F16C target features
+/// are enabled, `w0_ptr..w3_ptr` each point to valid `Q8_0` row bytes covering `cols` elements,
+/// and `xp0..xp3` each contain at least `cols / 32` `BlockQ8_1Pair` elements.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vnni,avx512bw,avx512vl,fma,f16c")]
-// SAFETY: GEMV ukernel. Same contract as the s-layout twin; writes are confined to `out` rows `..n_rows` passed in; inputs are read-only.
 pub unsafe fn gemm_ukernel_q8_0_q8_1_4r_8t_vnni512_raw_bcast(
     w0_ptr: *const u8,
     w1_ptr: *const u8,
@@ -725,10 +736,15 @@ unsafe fn gateup_4r_8t_pass_vnni512_raw_bcast<const PF_G: u8, const PF_U: u8>(
 /// - Executes the exact same instruction sequence in the exact same `b = 0..n_blocks`
 ///   order per `(row, pair)` accumulator, guaranteeing **100% bit-for-bit identical**
 ///   floating-point outputs.
+///
+/// # Safety
+///
+/// Caller guarantees AVX-512F, AVX-512VNNI, AVX-512BW, AVX-512VL, FMA, and F16C target features
+/// are enabled, `wg0_ptr..wg3_ptr` and `wu0_ptr..wu3_ptr` each point to valid `Q8_0` row bytes
+/// covering `cols` elements, and `xp0..xp3` each contain at least `cols / 32` `BlockQ8_1Pair` elements.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vnni,avx512bw,avx512vl,fma,f16c")]
 #[allow(clippy::too_many_arguments)]
-// SAFETY: GEMM ukernel. Same contract as `gemm_ukernel_q8_0_q8_1_4r_8t_vnni512_raw_bcast`; all inputs are read-only and valid for `cols / 32` blocks.
 pub unsafe fn gemm_ukernel_q8_0_q8_1_gateup_4r_8t_vnni512_raw_bcast(
     wg0_ptr: *const u8,
     wg1_ptr: *const u8,
@@ -1035,9 +1051,15 @@ for b in 0..n_blocks {
     ]
 }}
 
+/// AVX-512 VNNI 4-row x 8-token `Rowq8` raw-pointer microkernel.
+///
+/// # Safety
+///
+/// Caller guarantees AVX-512F, AVX-512VNNI, AVX-512BW, AVX-512VL, FMA, and F16C target features
+/// are enabled, `w0_ptr..w3_ptr` each point to valid `cols` bytes of `Rowq8` weights, `row_scales`
+/// has at least 4 elements, and `xp0..xp3` each contain at least `cols / 32` `BlockQ8_1Pair` elements.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vnni,avx512bw,avx512vl,fma,f16c")]
-// SAFETY: GEMV ukernel. Row bytes carry whole records of the given type (layout enforced by the record type); `x`/`out` row scratch are caller-sized to the declared row/tile counts; CPU features pinned by the dispatch chain above. Writes are confined to `out` rows `..n_rows` passed in; inputs are read-only.
 pub unsafe fn gemm_ukernel_q8_0_rowq8_4r_8t_vnni512_raw(
     w0_ptr: *const u8,
     w1_ptr: *const u8,
@@ -1214,9 +1236,16 @@ unsafe fn gemm_ukernel_q8_0_rowq8_4r_8t_vnni512_raw_panel_impl<const PF_MODE: u8
     ]
 }}
 
+/// AVX-512 VNNI 4-row x 8-token `Rowq8` packed tetrad-panel microkernel.
+///
+/// # Safety
+///
+/// Caller guarantees AVX-512F, AVX-512VNNI, AVX-512BW, AVX-512VL, FMA, and F16C target features
+/// are enabled, `panel_ptr` covers `(cols / 32 + block_offset) * 128` bytes of the packed
+/// tetrad panel, `row_scales` has at least 4 elements, and `xp0..xp3` each contain at least
+/// `cols / 32` `BlockQ8_1Pair` elements.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vnni,avx512bw,avx512vl,fma,f16c")]
-// SAFETY: GEMV ukernel. `panel_ptr` covers `(n_blocks + block_offset) * 128` bytes of the packed tetrad region (layout enforced by the packer); `x`/`out` row scratch are caller-sized to the declared row/tile counts; CPU features pinned by the dispatch chain above. Inputs are read-only.
 pub unsafe fn gemm_ukernel_q8_0_rowq8_4r_8t_vnni512_raw_panel(
     panel_ptr: *const u8,
     row_scales: &[f32],
@@ -1418,10 +1447,17 @@ unsafe fn gemm_ukernel_blockq8_4r_8t_vnni512_panel_impl<const PF_MODE: u8>(
     ]
 }}
 
+/// AVX-512 VNNI 4-row x 8-token `Blockq8` packed tetrad-panel microkernel.
+///
+/// # Safety
+///
+/// Caller guarantees AVX-512F, AVX-512VNNI, AVX-512BW, AVX-512VL, FMA, and F16C target features
+/// are enabled, `panel_ptr` covers `(cols / 32 + block_offset) * 128` bytes, `scales_ptr`
+/// covers `(cols / 32 + block_offset) * 8` bytes, `block_corr_x` covers `(cols / 32) * 8`
+/// floats, and `xp0..xp3` each contain at least `cols / 32` `BlockQ8_1Pair` elements.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vnni,avx512bw,avx512vl,fma,f16c")]
 #[allow(clippy::too_many_arguments)]
-// SAFETY: GEMM ukernel. `panel_ptr` covers `(n_blocks + block_offset) * 128` bytes, `scales_ptr` covers `(n_blocks + block_offset) * 8` bytes, and `block_corr_x` covers `n_blocks * 8` floats.
 pub unsafe fn gemm_ukernel_blockq8_4r_8t_vnni512_panel(
     panel_ptr: *const u8,
     scales_ptr: *const u8,
@@ -1621,10 +1657,15 @@ unsafe fn gemm_ukernel_rowq8_4r_8t_vnni512_panel_kslice_impl<const PF_MODE: u8, 
 /// (`acc_ptr[0..256]`) in L1D so a `10-12 KiB` `xp0..xp3` activation slice stays 100% resident
 /// in Zen 4's `32 KiB` L1D across `MC_SUB = 8` output tetrads (`32` rows) with `0` ULP drift
 /// and `0` ZMM stack spills.
+///
+/// # Safety
+///
+/// Caller guarantees AVX-512F, AVX-512VNNI, AVX-512BW, AVX-512VL, FMA, and F16C target features
+/// are enabled, `panel_ptr` covers `(n_blocks + block_offset) * 128` bytes, `xp0..xp3` each
+/// cover `n_blocks` `BlockQ8_1Pair` elements, and `acc_ptr` points to 256 writable `f32` values.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vnni,avx512bw,avx512vl,fma,f16c")]
 #[allow(clippy::too_many_arguments)]
-// SAFETY: GEMM ukernel. `panel_ptr` covers `(n_blocks + block_offset) * 128` bytes; `xp0..xp3` cover `n_blocks` pair blocks; `acc_ptr` covers `256` writable `f32`s.
 pub unsafe fn gemm_ukernel_rowq8_4r_8t_vnni512_panel_kslice(
     panel_ptr: *const u8,
     xp0: &[BlockQ8_1Pair],
@@ -1866,10 +1907,17 @@ unsafe fn gemm_ukernel_blockq8_4r_8t_vnni512_panel_kslice_impl<const PF_MODE: u8
 ///
 /// Accumulates `n_blocks` 32-element K-blocks into 18 unreduced `__m512` `f32` accumulators
 /// (`acc_ptr[0..288]`: `c00..c33` + `corr01` + `corr23`) in L1D (`0` ULP drift, `0` ZMM spills).
+///
+/// # Safety
+///
+/// Caller guarantees AVX-512F, AVX-512VNNI, AVX-512BW, AVX-512VL, FMA, and F16C target features
+/// are enabled, `panel_ptr` covers `(n_blocks + block_offset) * 128` bytes, `scales_ptr`
+/// covers `(n_blocks + block_offset) * 8` bytes, `xp0..xp3` each cover `n_blocks`
+/// `BlockQ8_1Pair` elements, `cx_ptr` covers `n_blocks * 8` floats, and `acc_ptr` points to
+/// 288 writable `f32` values.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vnni,avx512bw,avx512vl,fma,f16c")]
 #[allow(clippy::too_many_arguments)]
-// SAFETY: GEMM ukernel. `panel_ptr` covers `(n_blocks + block_offset) * 128` bytes, `scales_ptr` covers `(n_blocks + block_offset) * 8` bytes, `cx_ptr` covers `n_blocks * 8` floats, and `acc_ptr` covers `288` writable `f32`s.
 pub unsafe fn gemm_ukernel_blockq8_4r_8t_vnni512_panel_kslice(
     panel_ptr: *const u8,
     scales_ptr: *const u8,

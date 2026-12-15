@@ -577,9 +577,15 @@ crate::simd_dispatch!(has_avx2() && has_fma() && has_f16c() && cols >= 32, gemm_
     gemm_ukernel_q8_0_q8_1_3r_4t_scalar(w0_bytes, w1_bytes, w2_bytes, x0, x1, x2, x3, cols)
 }
 
+/// AVX-512 VNNI 3-row x 4-token `Q8_0` x `Q8_1` GEMM microkernel.
+///
+/// # Safety
+///
+/// Caller ensures AVX-512F, AVX-512VNNI, AVX-512BW, AVX-512VL, FMA, and F16C target features
+/// are available, and `w0_bytes..w2_bytes` and `x0..x3` cover at least `cols / 32` quantized
+/// blocks.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vnni,avx512bw,avx512vl,fma,f16c")]
-// SAFETY: Caller ensures AVX-512F/VNNI/BW/VL, FMA, and F16C are available, Q8_0 weight rows and Q8_1 input blocks cover the requested columns, and output storage is valid and non-aliasing.
 pub unsafe fn gemm_ukernel_q8_0_q8_1_3r_4t_vnni512(
     w0_bytes: &[u8],
     w1_bytes: &[u8],
@@ -1513,9 +1519,14 @@ unsafe fn gemm_ukernel_q8_0_q8_1_4r_4t_vnni_raw_impl<const PF_MODE: u8>(
 ///
 /// `pf_hint` selects the conditional `WeightPrefetch` strategy inside the
 /// kernel: `-1` = None, `_MM_HINT_T0` = TemporalL1, `_MM_HINT_NTA` = NonTemporal.
+///
+/// # Safety
+///
+/// Caller ensures AVX-512F, AVX-512VNNI, AVX-512BW, AVX-512VL, FMA, and F16C target features
+/// are available, `w0_ptr..w3_ptr` each point to valid `Q8_0` row bytes covering `cols` elements,
+/// and `x0..x3` each contain at least `cols / 32` `BlockQ8_1` elements.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vnni,avx512bw,avx512vl,fma,f16c")]
-// SAFETY: Caller ensures AVX-512F/VNNI/BW/VL, FMA, and F16C are available, Q8_0 weight rows and Q8_1 input blocks cover the requested columns, and output storage is valid and non-aliasing.
 pub unsafe fn gemm_ukernel_q8_0_q8_1_4r_4t_vnni_raw(
     w0_ptr: *const u8,
     w1_ptr: *const u8,
@@ -1559,9 +1570,14 @@ unsafe fn gemm_ukernel_q8_0_q8_1_4r_4t_vnni_vex_raw_impl<const PF_MODE: u8>(
 
 /// VEX-encoded AVX2+AVX-VNNI raw-pointer microkernel for CPUs that support `avxvnni`
 /// but NOT `avx512vl` (Intel 12th-15th Gen). VEX `vpdpbusd` only -- no EVEX/ZMM instructions.
+///
+/// # Safety
+///
+/// Caller ensures AVX-VNNI, AVX2, FMA, and F16C target features are available, `w0_ptr..w3_ptr`
+/// each point to valid `Q8_0` row bytes covering `cols` elements, and `x0..x3` each contain at
+/// least `cols / 32` `BlockQ8_1` elements.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avxvnni,avx2,fma,f16c")]
-// SAFETY: Caller ensures AVX-VNNI, AVX2, FMA, and F16C are available, Q8_0 weight rows and Q8_1 input blocks cover the requested columns, and output storage is valid and non-aliasing.
 pub unsafe fn gemm_ukernel_q8_0_q8_1_4r_4t_vnni_vex_raw(
     w0_ptr: *const u8,
     w1_ptr: *const u8,
@@ -1614,8 +1630,14 @@ unsafe fn gemm_ukernel_q8_0_q8_1_4r_4t_vnni(
     )
 }}
 
+/// Dispatches the 4-row x 4-token `Q8_0` x `Q8_1` microkernel across `vnni` paths.
+///
+/// # Safety
+///
+/// Caller ensures the CPU supports the target features corresponding to `vnni` (AVX-512 VNNI+VL
+/// or AVX-VNNI+AVX2, plus FMA and F16C), `w0_ptr..w3_ptr` each point to valid `Q8_0` row bytes
+/// covering `cols` elements, and `x0..x3` each contain at least `cols / 32` `BlockQ8_1` elements.
 #[inline(always)]
-// SAFETY: Caller ensures matching VNNI or AVX2, FMA, and F16C target features, Q8_0 weight rows and Q8_1 input blocks cover the requested columns, and output storage is valid and non-aliasing.
 pub unsafe fn gemm_ukernel_q8_0_q8_1_4r_4t_fast(
     w0_ptr: *const u8,
     w1_ptr: *const u8,

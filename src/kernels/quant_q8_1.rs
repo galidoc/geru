@@ -76,9 +76,13 @@ pub fn quantize_row_q8_1(x: &[f32], out: &mut [BlockQ8_1]) {
     quantize_row_q8_1_scalar(x, out);
 }
 
+/// Dynamically quantizes a row of FP32 activations into 32-element `BlockQ8_1` blocks (AVX2+FMA).
+///
+/// # Safety
+///
+/// Caller ensures AVX2 and FMA target features are available and `out.len() >= x.len() / 32`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-// SAFETY: Caller ensures AVX2 and FMA are available and out.len() >= x.len() / 32; reads 32-float blocks from x and writes whole BlockQ8_1 records within out.
 pub unsafe fn quantize_row_q8_1_avx2(x: &[f32], out: &mut [BlockQ8_1]) { unsafe {
     let cols = x.len();
     let n_blocks = cols / 32;
@@ -686,9 +690,14 @@ unsafe fn quantize_pair_block_q8_1_avx512_inline<const NEED_CORR: bool>(
     }
 }
 
+/// Quantizes a 32-element pair (`x0`, `x1`) into `out` and returns `(sum0, sum1)` (AVX-512).
+///
+/// # Safety
+///
+/// Caller guarantees AVX-512F, AVX-512VL, and AVX-512BW target features are enabled, and both
+/// `x0` and `x1` have at least 32 elements.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512bw")]
-// SAFETY: quantizer. Input slice is exactly 32 floats per block (checked by the enclosing safe wrapper); writes exactly one 40-byte/48-byte BlockQ8_1(-Pair) record into caller storage; AVX-512 pinned by dispatch chain above.
 pub unsafe fn quantize_pair_block_q8_1_avx512(x0: &[f32], x1: &[f32], out: &mut BlockQ8_1Pair) -> (f32, f32) {
     // SAFETY: Caller guarantees `x0.len() >= 32` and `x1.len() >= 32` and AVX-512F/VL/BW.
     unsafe { quantize_pair_block_q8_1_avx512_inline::<true>(x0.as_ptr(), x1.as_ptr(), out) }

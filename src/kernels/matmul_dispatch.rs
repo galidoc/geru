@@ -910,9 +910,15 @@ pub fn vec_dot_blockq8_panel_q8_1_4r_1t(
     vec_dot_blockq8_panel_q8_1_4r_1t_scalar(panel_tetrad, scales_tetrad, q_tok, n_blocks)
 }
 
+/// AVX-512 VNNI vector-dot microkernel for `N=1` / sub-8-token `Blockq8` tetrad panels.
+///
+/// # Safety
+///
+/// Caller guarantees AVX-512F, AVX-512VNNI, AVX-512BW, AVX-512VL, FMA, and F16C target features
+/// are enabled, `panel_tetrad` has at least `n_blocks * 128` bytes, `scales_tetrad` has at
+/// least `n_blocks * 8` bytes, and `q_tok` has at least `n_blocks` `BlockQ8_1` elements.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vnni,avx512bw,avx512vl,fma,f16c")]
-// SAFETY: GEMV ukernel for `N=1` / sub-8-token `Blockq8` tetrad panels (`0` ZMM spills).
 pub unsafe fn vec_dot_blockq8_panel_q8_1_4r_1t_vnni512(
     panel_tetrad: &[u8],
     scales_tetrad: &[u8],

@@ -16,9 +16,14 @@ use super::thread_pool::{global_thread_pool};
 #[cfg(doc)]
 use super::quant_q8_1::quantize_pair_block_q8_1;
 
+/// Fast 8-lane AVX2 `exp(x)` approximation.
+///
+/// # Safety
+///
+/// Caller ensures AVX2 and FMA target features are available; operates solely on SIMD register
+/// values with no memory access.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-// SAFETY: Caller ensures AVX2 and FMA are available; operates solely on SIMD register values with no memory access.
 pub unsafe fn _mm256_exp_ps_fast(x: __m256) -> __m256 {
     let min_x = _mm256_set1_ps(-88.0);
     let max_x = _mm256_set1_ps(87.3);
@@ -145,9 +150,15 @@ unsafe fn fused_swiglu_avx2_fma(gate: &[f32], up: &[f32], out: &mut [f32]) {
     }
 }}
 
+/// Fused `SiLU(gate) * up` epilogue for a 16-row tile across `seq_len` tokens (AVX2+FMA).
+///
+/// # Safety
+///
+/// Caller ensures AVX2 and FMA target features are available, `gate` and `up` contain at least
+/// `seq_len * 16` floats, and `out` points to writable non-overlapping rows at
+/// `r_base..r_base + 16` across `seq_len` tokens of stride `out_dim`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-// SAFETY: Caller ensures AVX2 and FMA are available, gate/up cover seq_len * 16 floats, and out has writable non-overlapping rows at r_base..r_base + 16 across seq_len tokens.
 pub unsafe fn fused_swiglu_16_rows_batch(
     gate: &[f32],
     up: &[f32],
@@ -192,10 +203,14 @@ pub unsafe fn fused_swiglu_16_rows_batch(
 /// `SiLU(g)` replaced by `0.5*g*(1+tanh(0.7978845608028654*g))`.
 /// tanh is evaluated as `(e-1)/(e+1)` with `e = exp(2x)`, matching the linear
 /// Li* epsilon-band semantics of the shared `exp` helper.
+///
+/// # Safety
+///
+/// Caller ensures AVX2 and FMA target features are available, `gate` and `up` contain at least
+/// `seq_len * 16` floats, and `out` points to writable non-overlapping rows at
+/// `r_base..r_base + 16` across `seq_len` tokens of stride `out_dim`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-// SAFETY: same contract as `fused_swiglu_16_rows_batch` -- slice-derived pointers with
-// exact `[seq_len * 16]` gate/up extents and `[seq_len * out_dim]` output rows.
 pub unsafe fn fused_glu_tanh_16_rows_batch(
     gate: &[f32],
     up: &[f32],
@@ -301,13 +316,19 @@ unsafe fn fused_glu_tanh_avx2_fma(gate: &[f32], up: &[f32], out: &mut [f32]) { u
 ///   in the GEMM ukernels' horizontal reduction.
 /// * `d = amax / 127` over the tile's 32 outputs; `d == 0` blocks keep the
 ///   `1/d = 0` convention (all-integer zeros).
+///
 /// AVX-512F+BW+VL+FMA variant of [`fused_swiglu_32_rows_to_q8_1_batch`]: evaluates
 /// 32 `SiLU(gate) * up` elements in TWO 512-bit `__m512` vectors (`_mm512_exp_ps_fast` +
 /// `_mm512_div_ps`), rounds via single-instruction `_mm512_cvt_roundps_epi32`, and packs
 /// 32 `i32`s -> 32 `i8`s via `_mm512_cvtsepi32_epi8`, halving `exp`/`div`/`round` vector ops.
+///
+/// # Safety
+///
+/// Caller ensures AVX-512F, AVX-512BW, AVX-512VL, and FMA target features are enabled,
+/// `gate` and `up` cover `seq_len * 32` floats, and `q8_1_out` points to at least
+/// `seq_len * n_blocks_per_tok` writable `BlockQ8_1` elements (with `tile_idx < n_blocks_per_tok`).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,fma")]
-// SAFETY: `gate`/`up` cover `seq_len * 32` floats; `q8_1_out` covers `(p * n_blocks_per_tok + tile_idx)` for `p < seq_len`; AVX-512F+BW+VL+FMA verified by caller.
 pub unsafe fn fused_swiglu_32_rows_to_q8_1_batch_avx512(
     gate: &[f32],
     up: &[f32],
@@ -369,9 +390,14 @@ pub unsafe fn fused_swiglu_32_rows_to_q8_1_batch_avx512(
 /// 32 `SiLU(gate) * up` elements per token in TWO 512-bit `__m512` vectors (`_mm512_exp_ps_fast` +
 /// `_mm512_div_ps`), rounds via `_mm512_cvt_roundps_epi32`, packs via `_mm512_cvtsepi32_epi8`,
 /// and writes the 64-byte-aligned `BlockQ8_1Pair` (`qs_pair` + `[d0; 8, d1; 8]` `dx_pair`).
+///
+/// # Safety
+///
+/// Caller ensures AVX-512F, AVX-512BW, AVX-512VL, and FMA target features are enabled,
+/// `gate` and `up` cover `n_pairs * 64` floats, and `pair_out` points to at least
+/// `n_pairs * n_blocks_per_pair` writable `BlockQ8_1Pair` elements (with `tile_idx < n_blocks_per_pair`).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,fma")]
-// SAFETY: `gate`/`up` cover `n_pairs * 64` floats; `pair_out` covers `(pair * n_blocks_per_pair + tile_idx)` for `pair < n_pairs`; AVX-512F+BW+VL+FMA verified by caller.
 pub unsafe fn fused_swiglu_32_rows_to_q8_1_pair_batch_avx512(
     gate: &[f32],
     up: &[f32],
@@ -432,9 +458,15 @@ pub unsafe fn fused_swiglu_32_rows_to_q8_1_pair_batch_avx512(
     }
 }}
 
+/// Fused 32-row SwiGLU and `BlockQ8_1` quantization epilogue across `seq_len` tokens.
+///
+/// # Safety
+///
+/// Caller ensures AVX2 and FMA target features are available, `gate` and `up` cover
+/// `seq_len * 32` floats, and `q8_1_out` points to at least `seq_len * n_blocks_per_tok`
+/// writable `BlockQ8_1` elements (with `tile_idx < n_blocks_per_tok`).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-// SAFETY: Caller ensures AVX2 and FMA are available, gate/up cover seq_len * 32 floats, and q8_1_out holds seq_len * n_blocks_per_tok writable blocks.
 pub unsafe fn fused_swiglu_32_rows_to_q8_1_batch(
     gate: &[f32],
     up: &[f32],
@@ -582,9 +614,14 @@ pub(crate) unsafe fn fused_swiglu_32_rows_to_q8_1_batch_avx2(
 ///
 /// `gate` / `up` are the `[seq_len * 32]` tile slices; `n_pairs = seq_len / 2`
 /// (pair mode only runs on whole 8-token sequences).
+///
+/// # Safety
+///
+/// Caller ensures AVX2 and FMA target features are available, `gate` and `up` cover
+/// `n_pairs * 64` floats, and `pair_out` points to at least `n_pairs * n_blocks_per_pair`
+/// writable `BlockQ8_1Pair` elements (with `tile_idx < n_blocks_per_pair`).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-// SAFETY: Caller ensures AVX2 and FMA are available, gate/up cover n_pairs * 64 floats, and pair_out holds n_pairs * n_blocks_per_pair writable blocks.
 pub unsafe fn fused_swiglu_32_rows_to_q8_1_pair_batch(
     gate: &[f32],
     up: &[f32],

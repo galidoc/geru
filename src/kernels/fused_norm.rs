@@ -942,10 +942,15 @@ unsafe fn rmsnorm_and_quantize_pair_row_avx512_inner<const NEED_CORR: bool>(
     (corr0, corr1)
 }}
 
+/// Computes RMSNorm and quantizes a token pair into `BlockQ8_1Pair` slots (AVX-512).
+///
+/// # Safety
+///
+/// Caller guarantees AVX-512F, AVX-512VL, AVX-512BW, and FMA target features are enabled,
+/// `x0_row`, `x1_row`, and `g` each have at least `n_blocks_per_row * 32` elements, and
+/// `out_row_pairs` points to at least `n_blocks_per_row` writable `BlockQ8_1Pair` slots.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512bw,fma")]
-// SAFETY: caller guarantees `x0_row`, `x1_row`, `g` have at least `n_blocks_per_row * 32` elements
-// and `out_row_pairs` points to `n_blocks_per_row` writable `BlockQ8_1Pair` slots.
 pub unsafe fn rmsnorm_and_quantize_pair_row_avx512(
     x0_row: &[f32],
     x1_row: &[f32],
@@ -1099,10 +1104,16 @@ pub unsafe fn residual_add_rmsnorm_and_quantize_pair_row_avx512(
     }
 }}
 
+/// Fused residual add, RMSNorm, and `BlockQ8_1Pair` quantization with block-wise correction (AVX-512).
+///
+/// # Safety
+///
+/// Caller guarantees AVX-512F, AVX-512VL, AVX-512BW, and FMA target features are enabled,
+/// `h0_row`, `h1_row`, `d0_row`, `d1_row`, and `g` each have at least `n_blocks_per_row * 32`
+/// elements, `out_row_pairs` points to at least `n_blocks_per_row` writable `BlockQ8_1Pair`
+/// slots, and `bcorr_pair_base` points to `b * 8 + 2` writable floats for `b in 0..n_blocks_per_row`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512bw,fma")]
-// SAFETY: same as `residual_add_rmsnorm_and_quantize_pair_row_avx512`, plus `bcorr_pair_base`
-// points to `b * 8 + 2` writable floats for `b in 0..n_blocks_per_row`.
 pub unsafe fn residual_add_rmsnorm_and_quantize_pair_row_bcorr_avx512(
     h0_row: &mut [f32],
     h1_row: &mut [f32],
@@ -1485,7 +1496,7 @@ pub fn fused_rmsnorm_and_quantize_pairs_batch(
     hidden: &[f32],
     gamma: &[f32],
     eps: f32,
-    mut normed: Option<&mut [f32]>,
+    normed: Option<&mut [f32]>,
     out_pairs: &mut [BlockQ8_1Pair],
     mut corr_scratch: Option<&mut [f32]>,
     d_model: usize,
@@ -1552,7 +1563,7 @@ pub fn fused_rmsnorm_and_quantize_pairs_batch(
     let g_len = gamma.len();
     let has_normed = normed.is_some();
     let has_corr = corr_scratch.is_some();
-    let o_ptr = normed.as_deref_mut().map_or(0, |n| n.as_mut_ptr() as usize);
+    let o_ptr = normed.map_or(0, |n| n.as_mut_ptr() as usize);
     let out_ptr = out_pairs.as_mut_ptr() as usize;
     let corr_ptr = corr_scratch.as_deref_mut().map_or(0, |c| c.as_mut_ptr() as usize);
     let can_fuse_avx512 = {
@@ -2141,7 +2152,7 @@ pub fn fused_residual_add_rmsnorm_and_quantize_pairs_and_bcorr_batch(
     delta: &[f32],
     gamma: &[f32],
     eps: f32,
-    mut normed: Option<&mut [f32]>,
+    normed: Option<&mut [f32]>,
     out_pairs: &mut [BlockQ8_1Pair],
     mut corr_scratch: Option<&mut [f32]>,
     mut block_corr_scratch: Option<&mut [f32]>,
@@ -2231,7 +2242,7 @@ pub fn fused_residual_add_rmsnorm_and_quantize_pairs_and_bcorr_batch(
     let has_normed = normed.is_some();
     let has_corr = corr_scratch.is_some();
     let has_bcorr = block_corr_scratch.is_some();
-    let o_ptr = normed.as_deref_mut().map_or(0, |n| n.as_mut_ptr() as usize);
+    let o_ptr = normed.map_or(0, |n| n.as_mut_ptr() as usize);
     let out_ptr = out_pairs.as_mut_ptr() as usize;
     let corr_ptr = corr_scratch.as_deref_mut().map_or(0, |c| c.as_mut_ptr() as usize);
     let bcorr_ptr = block_corr_scratch

@@ -115,6 +115,7 @@ impl Rowq8TetradPanel {
 ///   `panel[(t * n_blocks + b) * 128 + lane * 32 .. +32]` holds `(q_i8 + 128) as u8`.
 /// - `block_scales` (`tetrads * n_blocks * 8` bytes, 8B-aligned immediately after `tetrad_panel`):
 ///   `scales[(t * n_blocks + b) * 8 .. +8]` holds `[d0_f16, d1_f16, d2_f16, d3_f16]: [u16; 4]` LE.
+///
 /// Total byte footprint = `out_dim * n_blocks * 34` bytes (100% byte-size-identical to `Q8_0`).
 #[derive(Debug, Clone)]
 pub struct Blockq8PanelWeights {
