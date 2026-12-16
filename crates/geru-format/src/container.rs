@@ -1723,7 +1723,7 @@ impl<'a> GeruContainerView<'a> {
             })
     }
 
-    /// Validates finite quantization scales (`NaN`/`±Inf` poisoning defense) for all tensors
+    /// Validates finite quantization scales (`NaN`/`+/-Inf` poisoning defense) for all tensors
     /// belonging to `(modality, layer_index)` (used on first slot bring-in during `W > 0` streaming).
     pub fn validate_layer_scales(
         &self,
@@ -1943,7 +1943,7 @@ impl GeruContainerWriter {
     }
 
     /// Validates and stages a tensor for inclusion in the container.
-    /// Rejects non-finite scales (`NaN`/`±Inf`) at pack time before any file is written.
+    /// Rejects non-finite scales (`NaN`/`+/-Inf`) at pack time before any file is written.
     pub fn add_tensor(
         &mut self,
         name: impl Into<String>,
@@ -3052,6 +3052,27 @@ mod tests {
             GeruKvValue::String("qkv,wo".into()),
         );
         assert!(GpuTransformSpec::from_kv_map(&missing_2p_base).is_err());
+
+        for bad_roles in [",", "qkv,", "qkv,,wo", "qkv,qkv"] {
+            let mut dup_or_empty = kv_2p.clone();
+            dup_or_empty.insert(
+                crate::metadata::keys::GPU_HADAMARD_2PASS_ROLES.into(),
+                GeruKvValue::String(bad_roles.into()),
+            );
+            assert!(
+                GpuTransformSpec::from_kv_map(&dup_or_empty).is_err(),
+                "expected rejection for malformed role list {bad_roles:?}"
+            );
+        }
+        let mut ansi_role = kv_2p.clone();
+        ansi_role.insert(
+            crate::metadata::keys::GPU_HADAMARD_2PASS_ROLES.into(),
+            GeruKvValue::String("\x1b[31mFAKE\x1b[0m".into()),
+        );
+        let ansi_err = GpuTransformSpec::from_kv_map(&ansi_role)
+            .unwrap_err()
+            .to_string();
+        assert!(!ansi_err.contains('\x1b'), "ANSI escape leaked into error: {ansi_err:?}");
 
         let xform_all_gamma = GpuTransformSpec {
             gamma_folded: true,

@@ -867,6 +867,21 @@ fn validate_kv_string_allowlist(key: &str, val: &GeruKvValue) -> Result<(), Geru
         | keys::TEXT_POOLING_TYPE
         | keys::GERU_LAYOUT
         | keys::GPU_PANEL_ENCODING => validate_ascii_token(key, s, false),
+        keys::GPU_GAMMA_FOLDED_ROLES
+        | keys::GPU_HADAMARD_ROLES
+        | keys::GPU_HADAMARD_2PASS_ROLES => {
+            if s.len() > MAX_KV_KEY_LEN
+                || !s
+                    .bytes()
+                    .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b','))
+            {
+                return Err(GeruFormatError::MetadataSchemaError(format!(
+                    "key '{}' contains disallowed characters or exceeds length cap",
+                    key
+                )));
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -1431,15 +1446,46 @@ impl GpuTransformSpec {
                 keys::GPU_GAMMA_FOLDED
             )));
         }
-        for role in gamma_folded_roles.split(',').filter(|s| !s.is_empty()) {
-            if !matches!(role, "attn" | "ffn") {
-                return Err(GeruFormatError::MetadataSchemaError(format!(
-                    "unsupported {} entry '{}'",
-                    keys::GPU_GAMMA_FOLDED_ROLES,
-                    role
-                )));
+        fn validate_unique_role_list<const N: usize>(
+            key: &str,
+            raw: &str,
+            allowed: &[&str],
+        ) -> Result<(), GeruFormatError> {
+            debug_assert!(allowed.len() <= N);
+            if raw.is_empty() {
+                return Ok(());
             }
+            let mut seen: [&str; N] = [""; N];
+            for (seen_len, role) in raw.split(',').enumerate() {
+                if !allowed.contains(&role) {
+                    return Err(GeruFormatError::MetadataSchemaError(format!(
+                        "unsupported {} entry '{}'",
+                        key,
+                        crate::sanitize_for_terminal(role)
+                    )));
+                }
+                if seen[..seen_len].contains(&role) {
+                    return Err(GeruFormatError::MetadataSchemaError(format!(
+                        "duplicate {} entry '{}'",
+                        key, role
+                    )));
+                }
+                if seen_len >= N {
+                    return Err(GeruFormatError::MetadataSchemaError(format!(
+                        "too many {} entries",
+                        key
+                    )));
+                }
+                seen[seen_len] = role;
+            }
+            Ok(())
         }
+
+        validate_unique_role_list::<2>(
+            keys::GPU_GAMMA_FOLDED_ROLES,
+            &gamma_folded_roles,
+            &["attn", "ffn"],
+        )?;
         let hadamard_block = match map.get(keys::GPU_HADAMARD_BLOCK) {
             Some(GeruKvValue::U32(n)) => *n,
             Some(_) => {
@@ -1473,15 +1519,11 @@ impl GpuTransformSpec {
                 keys::GPU_HADAMARD_BLOCK
             )));
         }
-        for role in hadamard_roles.split(',').filter(|s| !s.is_empty()) {
-            if !matches!(role, "qkv" | "wo" | "gate_up" | "wdown") {
-                return Err(GeruFormatError::MetadataSchemaError(format!(
-                    "unsupported {} entry '{}'",
-                    keys::GPU_HADAMARD_ROLES,
-                    role
-                )));
-            }
-        }
+        validate_unique_role_list::<4>(
+            keys::GPU_HADAMARD_ROLES,
+            &hadamard_roles,
+            &["qkv", "wo", "gate_up", "wdown"],
+        )?;
         let hadamard_2pass_roles = match map.get(keys::GPU_HADAMARD_2PASS_ROLES) {
             Some(GeruKvValue::String(s)) => s.clone(),
             Some(_) => {
@@ -1499,21 +1541,21 @@ impl GpuTransformSpec {
                 keys::GPU_HADAMARD_BLOCK
             )));
         }
-        for role in hadamard_2pass_roles.split(',').filter(|s| !s.is_empty()) {
-            if !matches!(role, "qkv" | "wo" | "gate_up" | "wdown") {
-                return Err(GeruFormatError::MetadataSchemaError(format!(
-                    "unsupported {} entry '{}'",
-                    keys::GPU_HADAMARD_2PASS_ROLES,
-                    role
-                )));
-            }
-            if !hadamard_roles.split(',').any(|r| r == role) {
-                return Err(GeruFormatError::MetadataSchemaError(format!(
-                    "{} entry '{}' missing from {}",
-                    keys::GPU_HADAMARD_2PASS_ROLES,
-                    role,
-                    keys::GPU_HADAMARD_ROLES
-                )));
+        validate_unique_role_list::<4>(
+            keys::GPU_HADAMARD_2PASS_ROLES,
+            &hadamard_2pass_roles,
+            &["qkv", "wo", "gate_up", "wdown"],
+        )?;
+        if !hadamard_2pass_roles.is_empty() {
+            for role in hadamard_2pass_roles.split(',') {
+                if !hadamard_roles.split(',').any(|r| r == role) {
+                    return Err(GeruFormatError::MetadataSchemaError(format!(
+                        "{} entry '{}' missing from {}",
+                        keys::GPU_HADAMARD_2PASS_ROLES,
+                        role,
+                        keys::GPU_HADAMARD_ROLES
+                    )));
+                }
             }
         }
         Ok(Self {
