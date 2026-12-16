@@ -1923,17 +1923,17 @@ mod win_vram {
                 use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
                 let h = crate::fs_util::load_windows_system32_dll("pdh.dll")?;
                 let api = (|| {
-                    let p_open = GetProcAddress(h, b"PdhOpenQueryW\0".as_ptr())?;
-                    let p_add = GetProcAddress(h, b"PdhAddEnglishCounterW\0".as_ptr())?;
-                    let p_col = GetProcAddress(h, b"PdhCollectQueryData\0".as_ptr())?;
-                    let p_arr = GetProcAddress(h, b"PdhGetFormattedCounterArrayW\0".as_ptr())?;
-                    let p_close = GetProcAddress(h, b"PdhCloseQuery\0".as_ptr())?;
+                    let p_open = GetProcAddress(h, c"PdhOpenQueryW".as_ptr().cast::<u8>())?;
+                    let p_add = GetProcAddress(h, c"PdhAddEnglishCounterW".as_ptr().cast::<u8>())?;
+                    let p_col = GetProcAddress(h, c"PdhCollectQueryData".as_ptr().cast::<u8>())?;
+                    let p_arr = GetProcAddress(h, c"PdhGetFormattedCounterArrayW".as_ptr().cast::<u8>())?;
+                    let p_close = GetProcAddress(h, c"PdhCloseQuery".as_ptr().cast::<u8>())?;
                     Some(PdhApi {
-                        open_query: std::mem::transmute(p_open),
-                        add_english_counter: std::mem::transmute(p_add),
-                        collect_query_data: std::mem::transmute(p_col),
-                        get_formatted_array: std::mem::transmute(p_arr),
-                        close_query: std::mem::transmute(p_close),
+                        open_query: std::mem::transmute::<unsafe extern "system" fn() -> isize, PfnPdhOpenQueryW>(p_open),
+                        add_english_counter: std::mem::transmute::<unsafe extern "system" fn() -> isize, PfnPdhAddEnglishCounterW>(p_add),
+                        collect_query_data: std::mem::transmute::<unsafe extern "system" fn() -> isize, PfnPdhCollectQueryData>(p_col),
+                        get_formatted_array: std::mem::transmute::<unsafe extern "system" fn() -> isize, PfnPdhGetFormattedCounterArrayW>(p_arr),
+                        close_query: std::mem::transmute::<unsafe extern "system" fn() -> isize, PfnPdhCloseQuery>(p_close),
                     })
                 })();
                 if api.is_none() {
@@ -2162,13 +2162,13 @@ mod win_vram {
                 use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
                 let h = crate::fs_util::load_windows_system32_dll("gdi32.dll")?;
                 let api = (|| {
-                    let p_enum = GetProcAddress(h, b"D3DKMTEnumAdapters2\0".as_ptr())?;
-                    let p_close = GetProcAddress(h, b"D3DKMTCloseAdapter\0".as_ptr());
-                    let p_query = GetProcAddress(h, b"D3DKMTQueryStatistics\0".as_ptr())?;
+                    let p_enum = GetProcAddress(h, c"D3DKMTEnumAdapters2".as_ptr().cast::<u8>())?;
+                    let p_close = GetProcAddress(h, c"D3DKMTCloseAdapter".as_ptr().cast::<u8>());
+                    let p_query = GetProcAddress(h, c"D3DKMTQueryStatistics".as_ptr().cast::<u8>())?;
                     Some(D3dkmtApi {
-                        enum_adapters2: std::mem::transmute(p_enum),
-                        close_adapter: p_close.map(|f| std::mem::transmute(f)),
-                        query_statistics: std::mem::transmute(p_query),
+                        enum_adapters2: std::mem::transmute::<unsafe extern "system" fn() -> isize, PfnD3dkmtEnumAdapters2>(p_enum),
+                        close_adapter: p_close.map(|f| std::mem::transmute::<unsafe extern "system" fn() -> isize, PfnD3dkmtCloseAdapter>(f)),
+                        query_statistics: std::mem::transmute::<unsafe extern "system" fn() -> isize, PfnD3dkmtQueryStatistics>(p_query),
                     })
                 })();
                 if api.is_none() {

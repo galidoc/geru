@@ -225,7 +225,7 @@ pub(super) fn build_synthetic_geru_container_sized(
 
     let mut tokens = Vec::with_capacity(vocab_size);
     for b in 0..256u32 {
-        let ch = char::from_u32(if b >= 33 && b <= 126 { b } else { b + 256 }).unwrap();
+        let ch = char::from_u32(if (33..=126).contains(&b) { b } else { b + 256 }).unwrap();
         tokens.push(ch.to_string());
     }
     tokens.push("Hello".to_string());
@@ -568,7 +568,7 @@ pub(super) fn build_synthetic_geru_v2_container_custom(
 
     let mut tokens = Vec::with_capacity(vocab_size);
     for b in 0..256u32 {
-        let ch = char::from_u32(if b >= 33 && b <= 126 { b } else { b + 256 }).unwrap();
+        let ch = char::from_u32(if (33..=126).contains(&b) { b } else { b + 256 }).unwrap();
         tokens.push(ch.to_string());
     }
     tokens.push("Hello".to_string());
@@ -1119,7 +1119,7 @@ pub(super) fn build_synthetic_rerank_gguf(path: &Path, truncated_output_head: bo
             257 => "no".to_string(),
             258 => "<|im_start|>".to_string(),
             259 => "<|im_end|>".to_string(),
-            b => char::from_u32(if b >= 33 && b <= 126 { b as u32 } else { (b as u32) + 256 })
+            b => char::from_u32(if (33..=126).contains(&b) { b as u32 } else { (b as u32) + 256 })
                 .unwrap()
                 .to_string(),
         })

@@ -82,7 +82,7 @@ fn test_pinned_prefix_cache_lifecycle() {
 #[test]
 fn test_pinned_prefix_cache_rejects_truncated_kv_and_non_finite_floats() {
     let mut cache = PinnedPrefixKvCache::new("hello world", &[1, 2, 3, 4], 1, 1, 4);
-    cache.store_layer_kv(0, &vec![1.0; 16], &vec![2.0; 16]).unwrap();
+    cache.store_layer_kv(0, &[1.0; 16], &[2.0; 16]).unwrap();
     let valid = cache.save_to_bytes();
 
     // 1. Truncate inside KV payload while total_kv_bytes <= valid.len()

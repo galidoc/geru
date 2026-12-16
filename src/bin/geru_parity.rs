@@ -1703,7 +1703,7 @@ fn run_model_parity(args: &ParityRunArgs) -> Result<FullModelParityReport, Box<d
     } else {
         let sub_tokens: Vec<Vec<u32>> = eval_list.iter().map(|&idx| spec.hf_token_ids[idx].clone()).collect();
         let (locked_res, _) = engine.embed_batch_budgeted(sub_tokens)?;
-        for (&idx, emb) in eval_list.iter().zip(locked_res.into_iter()) {
+        for (&idx, emb) in eval_list.iter().zip(locked_res) {
             locked_rows[idx] = emb.fp32;
         }
     }
@@ -1732,7 +1732,7 @@ fn run_model_parity(args: &ParityRunArgs) -> Result<FullModelParityReport, Box<d
                 .map(|&idx| spec.texts[idx].as_str())
                 .collect();
             let (e2e_res, _) = engine.embed_batch(&raw_refs)?;
-            for (&idx, emb) in mismatched_eval.iter().zip(e2e_res.into_iter()) {
+            for (&idx, emb) in mismatched_eval.iter().zip(e2e_res) {
                 e2e_rows[idx] = emb.fp32;
             }
             t_e2e.elapsed().as_secs_f64()

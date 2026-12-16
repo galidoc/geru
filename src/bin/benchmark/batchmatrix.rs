@@ -376,7 +376,7 @@ pub fn run_batch_worker(args: &[String]) -> Result<(), Box<dyn std::error::Error
             "--batch-profiles" if i + 1 < args.len() => {
                 let parsed: Vec<ProfileKind> = args[i + 1]
                     .split(',')
-                    .filter_map(|s| ProfileKind::parse(s))
+                    .filter_map(ProfileKind::parse)
                     .collect();
                 if !parsed.is_empty() {
                     profiles = parsed;
@@ -806,7 +806,7 @@ pub fn run_batch_matrix_parent(args: &[String]) -> Result<(), Box<dyn std::error
             "--batch-profiles" if i + 1 < args.len() => {
                 let parsed: Vec<ProfileKind> = args[i + 1]
                     .split(',')
-                    .filter_map(|s| ProfileKind::parse(s))
+                    .filter_map(ProfileKind::parse)
                     .collect();
                 if !parsed.is_empty() {
                     profiles = parsed;
@@ -1021,8 +1021,8 @@ pub fn run_batch_matrix_parent(args: &[String]) -> Result<(), Box<dyn std::error
                     }
                 }
                 "progress" => {
-                    print!(
-                        "  cell B={} {} rep {} measured\n",
+                    println!(
+                        "  cell B={} {} rep {} measured",
                         v["b"], v["profile"], v["rep"]
                     );
                     let _ = std::io::stdout().flush();
@@ -1052,7 +1052,7 @@ pub fn run_batch_matrix_parent(args: &[String]) -> Result<(), Box<dyn std::error
         llama_parallel_found
     );
     let llama_ref_summary = if llama_ref {
-        let threads0 = *threads_list.iter().next().unwrap_or(&8);
+        let threads0 = *threads_list.first().unwrap_or(&8);
         match super::resolve_llamacpp_gguf_for(&model_path, llama_model_override.as_deref())
             .map_err(|e| -> Box<dyn std::error::Error> { e.into() })
             .and_then(|lm| llama_batched_ref_leg(&llama_dir, &lm, &run_dir, threads0, reps))
@@ -1089,7 +1089,7 @@ pub fn run_batch_matrix_parent(args: &[String]) -> Result<(), Box<dyn std::error
         timestamp: timestamp.clone(),
         model_path: model_path.to_string_lossy().to_string(),
         model_size_mib: file_size_mib,
-        threads: *threads_list.iter().next().unwrap_or(&0),
+        threads: *threads_list.first().unwrap_or(&0),
         policy: policy.clone(),
         target_tokens,
         reps_per_cell: reps,
@@ -1386,7 +1386,7 @@ mod tests {
         let short = docs.iter().filter(|d| d.len() < 64).count();
         assert_eq!(long + short, 128);
         // ~5 % long (FNV corridor; tolerate the integer granularity band)
-        assert!(long >= 2 && long <= 12, "long docs = {long}");
+        assert!((2..=12).contains(&long), "long docs = {long}");
         assert!(docs[0].len() < 64 || docs[0].len() >= 400);
     }
 

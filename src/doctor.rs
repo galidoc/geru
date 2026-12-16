@@ -642,7 +642,7 @@ fn windows_os_version() -> (String, String, String) {
     unsafe {
         let h = GetModuleHandleW(ntdll_w.as_ptr());
         if !h.is_null() {
-            if let Some(proc_fn) = GetProcAddress(h, b"RtlGetVersion\0".as_ptr()) {
+            if let Some(proc_fn) = GetProcAddress(h, c"RtlGetVersion".as_ptr().cast::<u8>()) {
                 let rtl_get_version: PfnRtlGetVersion = std::mem::transmute(proc_fn);
                 let mut info: OsVersionInfoW = std::mem::zeroed();
                 info.dw_os_version_info_size = std::mem::size_of::<OsVersionInfoW>() as u32;
@@ -1059,14 +1059,14 @@ fn probe_nvml_metadata() -> Option<NvmlMetaProbe> {
             shutdown: None,
         };
         let init: PfnNvmlInitV2 =
-            std::mem::transmute(GetProcAddress(h, b"nvmlInit_v2\0".as_ptr())?);
+            std::mem::transmute(GetProcAddress(h, c"nvmlInit_v2".as_ptr().cast::<u8>())?);
         if init() != 0 {
             return None;
         }
         guard.shutdown =
-            GetProcAddress(h, b"nvmlShutdown\0".as_ptr()).map(|f| std::mem::transmute(f));
+            GetProcAddress(h, c"nvmlShutdown".as_ptr().cast::<u8>()).map(|f| std::mem::transmute(f));
         let drv_ver =
-            GetProcAddress(h, b"nvmlSystemGetDriverVersion\0".as_ptr()).and_then(|f| {
+            GetProcAddress(h, c"nvmlSystemGetDriverVersion".as_ptr().cast::<u8>()).and_then(|f| {
                 let fn_drv: PfnNvmlSystemGetDriverVersion = std::mem::transmute(f);
                 let mut buf = [0 as c_char; 96];
                 if fn_drv(buf.as_mut_ptr(), buf.len() as u32) == 0 {
@@ -1078,10 +1078,10 @@ fn probe_nvml_metadata() -> Option<NvmlMetaProbe> {
             });
         let mut models = Vec::new();
         if let (Some(f_cnt), Some(f_hdl), Some(f_uuid), Some(f_dm)) = (
-            GetProcAddress(h, b"nvmlDeviceGetCount_v2\0".as_ptr()),
-            GetProcAddress(h, b"nvmlDeviceGetHandleByIndex_v2\0".as_ptr()),
-            GetProcAddress(h, b"nvmlDeviceGetUUID\0".as_ptr()),
-            GetProcAddress(h, b"nvmlDeviceGetDriverModel\0".as_ptr()),
+            GetProcAddress(h, c"nvmlDeviceGetCount_v2".as_ptr().cast::<u8>()),
+            GetProcAddress(h, c"nvmlDeviceGetHandleByIndex_v2".as_ptr().cast::<u8>()),
+            GetProcAddress(h, c"nvmlDeviceGetUUID".as_ptr().cast::<u8>()),
+            GetProcAddress(h, c"nvmlDeviceGetDriverModel".as_ptr().cast::<u8>()),
         ) {
             let get_cnt: PfnNvmlDeviceGetCountV2 = std::mem::transmute(f_cnt);
             let get_hdl: PfnNvmlDeviceGetHandleByIndexV2 = std::mem::transmute(f_hdl);
@@ -1429,8 +1429,10 @@ fn probe_vulkan_gpus() -> (bool, Vec<VulkanGpuDeviceInfo>) {
 
             let mut coop_feat = VkPhysicalDeviceCooperativeMatrixFeaturesKHR::default();
             let mut v13_feat = VkPhysicalDeviceVulkan13Features::default();
-            let mut v12_feat = VkPhysicalDeviceVulkan12Features::default();
-            v12_feat.pNext = (&mut v13_feat as *mut VkPhysicalDeviceVulkan13Features) as *mut c_void;
+            let mut v12_feat = VkPhysicalDeviceVulkan12Features {
+                pNext: (&mut v13_feat as *mut VkPhysicalDeviceVulkan13Features) as *mut c_void,
+                ..Default::default()
+            };
             if has_coopmat_ext {
                 v13_feat.pNext = (&mut coop_feat
                     as *mut VkPhysicalDeviceCooperativeMatrixFeaturesKHR)
@@ -1671,7 +1673,7 @@ fn self_test_cuda(x: &[f32], w: &[f32], ref_out: &[f32]) -> SelfTestResult {
         let mut w_packed = vec![0u8; w_len];
         // SAFETY: `w` is an initialized `f32` slice whose `w.len() * 4` bytes are valid to read as `[u8]`.
         let w_bytes = unsafe {
-            std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * std::mem::size_of::<f32>())
+            std::slice::from_raw_parts(w.as_ptr() as *const u8, std::mem::size_of_val(w))
         };
         requant_f32_tensor_to_gpu_tc_i8_group128_into(w_bytes, N, N, 1, &mut w_packed)
             .map_err(|e| e.to_string())?;

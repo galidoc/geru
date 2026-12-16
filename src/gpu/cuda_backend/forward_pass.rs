@@ -354,7 +354,7 @@ impl CudaGpuEngine {
         prefix_cache_capture: Option<&mut PinnedPrefixKvCache>,
         prefix_cache_inject: Option<&PinnedPrefixKvCache>,
         vram_prefix_capture: Option<VramPrefixCaptureDest>,
-        mut profile_out: Option<&mut Vec<LayerCycleProfile>>,
+        profile_out: Option<&mut Vec<LayerCycleProfile>>,
         allow_causal_chunking: bool,
         x_preloaded_to_x_bda: bool,
     ) -> Result<(Vec<f32>, Option<Vec<f32>>), GeruError> {
@@ -550,7 +550,7 @@ impl CudaGpuEngine {
             && match (l1_target, pool_code) {
                 (L1SliceTarget::Single(0), 1) => true,
                 (L1SliceTarget::Single(p), 0) if p + 1 == seq_len => true,
-                (L1SliceTarget::None, 0 | 1 | 2) if seq_len == 1 => true,
+                (L1SliceTarget::None, 0..=2) if seq_len == 1 => true,
                 _ => false,
             };
         let out_elems = pool_num_items * d_mrl;
@@ -2654,7 +2654,7 @@ impl CudaGpuEngine {
             None
         };
 
-        if let Some(pout) = profile_out.as_deref_mut() {
+        if let Some(pout) = profile_out {
             let nvml_snap = ungraphed_nvml_snap.or_else(|| {
                 self.ctx
                     .nvml

@@ -1408,7 +1408,7 @@ impl VulkanLib {
             let h = crate::fs_util::load_windows_system32_dll("vulkan-1.dll")
                 .ok_or_else(|| "Failed loading vulkan-1.dll from System32".to_string())?;
             // SAFETY: `h` is non-null live HMODULE, ASCII symbol name NUL-terminated.
-            let sym = unsafe { GetProcAddress(h, b"vkGetInstanceProcAddr\0".as_ptr()) };
+            let sym = unsafe { GetProcAddress(h, c"vkGetInstanceProcAddr".as_ptr().cast::<u8>()) };
             let Some(f) = sym else {
                 // SAFETY: `h` is a valid module handle from `load_windows_system32_dll` being released on error.
                 unsafe {
@@ -1882,35 +1882,47 @@ fn load_nvml_symbols() -> Option<&'static NvmlSymbols> {
                 use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
                 let h = crate::fs_util::load_windows_system32_dll("nvml.dll")?;
                 let res = (|| {
-                    let p_init = GetProcAddress(h, b"nvmlInit_v2\0".as_ptr())?;
-                    let p_cnt = GetProcAddress(h, b"nvmlDeviceGetCount_v2\0".as_ptr());
-                    let p_handle = GetProcAddress(h, b"nvmlDeviceGetHandleByIndex_v2\0".as_ptr())?;
-                    let p_huuid = GetProcAddress(h, b"nvmlDeviceGetHandleByUUID\0".as_ptr());
-                    let p_uuid = GetProcAddress(h, b"nvmlDeviceGetUUID\0".as_ptr());
-                    let p_mem = GetProcAddress(h, b"nvmlDeviceGetMemoryInfo\0".as_ptr())?;
-                    let p_clk = GetProcAddress(h, b"nvmlDeviceGetClockInfo\0".as_ptr());
-                    let p_pwr = GetProcAddress(h, b"nvmlDeviceGetPowerUsage\0".as_ptr());
+                    let p_init = GetProcAddress(h, c"nvmlInit_v2".as_ptr().cast::<u8>())?;
+                    let p_cnt = GetProcAddress(h, c"nvmlDeviceGetCount_v2".as_ptr().cast::<u8>());
+                    let p_handle = GetProcAddress(h, c"nvmlDeviceGetHandleByIndex_v2".as_ptr().cast::<u8>())?;
+                    let p_huuid = GetProcAddress(h, c"nvmlDeviceGetHandleByUUID".as_ptr().cast::<u8>());
+                    let p_uuid = GetProcAddress(h, c"nvmlDeviceGetUUID".as_ptr().cast::<u8>());
+                    let p_mem = GetProcAddress(h, c"nvmlDeviceGetMemoryInfo".as_ptr().cast::<u8>())?;
+                    let p_clk = GetProcAddress(h, c"nvmlDeviceGetClockInfo".as_ptr().cast::<u8>());
+                    let p_pwr = GetProcAddress(h, c"nvmlDeviceGetPowerUsage".as_ptr().cast::<u8>());
                     let p_thr = GetProcAddress(
                         h,
-                        b"nvmlDeviceGetCurrentClocksThrottleReasons\0".as_ptr(),
+                        c"nvmlDeviceGetCurrentClocksThrottleReasons".as_ptr().cast::<u8>(),
                     );
                     let get_compute_procs = if let Some(f) = GetProcAddress(
                         h,
-                        b"nvmlDeviceGetComputeRunningProcesses_v3\0".as_ptr(),
+                        c"nvmlDeviceGetComputeRunningProcesses_v3".as_ptr().cast::<u8>(),
                     ) {
-                        Some(NvmlRunningProcsFn::V3(std::mem::transmute(f)))
+                        Some(NvmlRunningProcsFn::V3(
+                            std::mem::transmute::<unsafe extern "system" fn() -> isize, PfnNvmlDeviceGetRunningProcessesV2>(f),
+                        ))
                     } else {
-                        GetProcAddress(h, b"nvmlDeviceGetComputeRunningProcesses_v2\0".as_ptr())
-                            .map(|f| NvmlRunningProcsFn::V2Legacy(std::mem::transmute(f)))
+                        GetProcAddress(h, c"nvmlDeviceGetComputeRunningProcesses_v2".as_ptr().cast::<u8>())
+                            .map(|f| {
+                                NvmlRunningProcsFn::V2Legacy(
+                                    std::mem::transmute::<unsafe extern "system" fn() -> isize, PfnNvmlDeviceGetRunningProcessesV1>(f),
+                                )
+                            })
                     };
                     let get_graphics_procs = if let Some(f) = GetProcAddress(
                         h,
-                        b"nvmlDeviceGetGraphicsRunningProcesses_v3\0".as_ptr(),
+                        c"nvmlDeviceGetGraphicsRunningProcesses_v3".as_ptr().cast::<u8>(),
                     ) {
-                        Some(NvmlRunningProcsFn::V3(std::mem::transmute(f)))
+                        Some(NvmlRunningProcsFn::V3(
+                            std::mem::transmute::<unsafe extern "system" fn() -> isize, PfnNvmlDeviceGetRunningProcessesV2>(f),
+                        ))
                     } else {
-                        GetProcAddress(h, b"nvmlDeviceGetGraphicsRunningProcesses_v2\0".as_ptr())
-                            .map(|f| NvmlRunningProcsFn::V2Legacy(std::mem::transmute(f)))
+                        GetProcAddress(h, c"nvmlDeviceGetGraphicsRunningProcesses_v2".as_ptr().cast::<u8>())
+                            .map(|f| {
+                                NvmlRunningProcsFn::V2Legacy(
+                                    std::mem::transmute::<unsafe extern "system" fn() -> isize, PfnNvmlDeviceGetRunningProcessesV1>(f),
+                                )
+                            })
                     };
                     let init: PfnNvmlInitV2 = std::mem::transmute(p_init);
                     if (init)() != 0 {
@@ -1918,10 +1930,10 @@ fn load_nvml_symbols() -> Option<&'static NvmlSymbols> {
                     }
                     Some(NvmlSymbols {
                         get_count: p_cnt.map(|f| std::mem::transmute(f)),
-                        get_handle_by_index: std::mem::transmute(p_handle),
+                        get_handle_by_index: std::mem::transmute::<unsafe extern "system" fn() -> isize, PfnNvmlDeviceGetHandleByIndexV2>(p_handle),
                         get_handle_by_uuid: p_huuid.map(|f| std::mem::transmute(f)),
                         get_uuid: p_uuid.map(|f| std::mem::transmute(f)),
-                        get_mem: std::mem::transmute(p_mem),
+                        get_mem: std::mem::transmute::<unsafe extern "system" fn() -> isize, PfnNvmlDeviceGetMemoryInfo>(p_mem),
                         get_clk: p_clk.map(|f| std::mem::transmute(f)),
                         get_pwr: p_pwr.map(|f| std::mem::transmute(f)),
                         get_thr: p_thr.map(|f| std::mem::transmute(f)),
@@ -1962,47 +1974,77 @@ fn load_nvml_symbols() -> Option<&'static NvmlSymbols> {
                     b"nvmlDeviceGetComputeRunningProcesses_v3\0".as_ptr() as *const c_char,
                 );
                 let get_compute_procs = if !p_cprocs_v3.is_null() {
-                    Some(NvmlRunningProcsFn::V3(std::mem::transmute(p_cprocs_v3)))
+                    Some(NvmlRunningProcsFn::V3(
+                        std::mem::transmute::<*mut c_void, PfnNvmlDeviceGetRunningProcessesV2>(
+                            p_cprocs_v3,
+                        ),
+                    ))
                 } else {
                     let p_cprocs_v2 = libc::dlsym(
                         h,
                         b"nvmlDeviceGetComputeRunningProcesses_v2\0".as_ptr() as *const c_char,
                     );
-                    (!p_cprocs_v2.is_null())
-                        .then(|| NvmlRunningProcsFn::V2Legacy(std::mem::transmute(p_cprocs_v2)))
+                    (!p_cprocs_v2.is_null()).then(|| {
+                        NvmlRunningProcsFn::V2Legacy(std::mem::transmute::<
+                            *mut c_void,
+                            PfnNvmlDeviceGetRunningProcessesV1,
+                        >(p_cprocs_v2))
+                    })
                 };
                 let p_gprocs_v3 = libc::dlsym(
                     h,
                     b"nvmlDeviceGetGraphicsRunningProcesses_v3\0".as_ptr() as *const c_char,
                 );
                 let get_graphics_procs = if !p_gprocs_v3.is_null() {
-                    Some(NvmlRunningProcsFn::V3(std::mem::transmute(p_gprocs_v3)))
+                    Some(NvmlRunningProcsFn::V3(
+                        std::mem::transmute::<*mut c_void, PfnNvmlDeviceGetRunningProcessesV2>(
+                            p_gprocs_v3,
+                        ),
+                    ))
                 } else {
                     let p_gprocs_v2 = libc::dlsym(
                         h,
                         b"nvmlDeviceGetGraphicsRunningProcesses_v2\0".as_ptr() as *const c_char,
                     );
-                    (!p_gprocs_v2.is_null())
-                        .then(|| NvmlRunningProcsFn::V2Legacy(std::mem::transmute(p_gprocs_v2)))
+                    (!p_gprocs_v2.is_null()).then(|| {
+                        NvmlRunningProcsFn::V2Legacy(std::mem::transmute::<
+                            *mut c_void,
+                            PfnNvmlDeviceGetRunningProcessesV1,
+                        >(p_gprocs_v2))
+                    })
                 };
                 if p_init.is_null() || p_handle.is_null() || p_mem.is_null() {
                     libc::dlclose(h);
                     return None;
                 }
-                let init: PfnNvmlInitV2 = std::mem::transmute(p_init);
+                let init: PfnNvmlInitV2 = std::mem::transmute::<*mut c_void, PfnNvmlInitV2>(p_init);
                 if (init)() != 0 {
                     libc::dlclose(h);
                     return None;
                 }
                 Some(NvmlSymbols {
-                    get_count: (!p_cnt.is_null()).then(|| std::mem::transmute(p_cnt)),
-                    get_handle_by_index: std::mem::transmute(p_handle),
-                    get_handle_by_uuid: (!p_huuid.is_null()).then(|| std::mem::transmute(p_huuid)),
-                    get_uuid: (!p_uuid.is_null()).then(|| std::mem::transmute(p_uuid)),
-                    get_mem: std::mem::transmute(p_mem),
-                    get_clk: (!p_clk.is_null()).then(|| std::mem::transmute(p_clk)),
-                    get_pwr: (!p_pwr.is_null()).then(|| std::mem::transmute(p_pwr)),
-                    get_thr: (!p_thr.is_null()).then(|| std::mem::transmute(p_thr)),
+                    get_count: (!p_cnt.is_null()).then(|| {
+                        std::mem::transmute::<*mut c_void, PfnNvmlDeviceGetCountV2>(p_cnt)
+                    }),
+                    get_handle_by_index: std::mem::transmute::<
+                        *mut c_void,
+                        PfnNvmlDeviceGetHandleByIndexV2,
+                    >(p_handle),
+                    get_handle_by_uuid: (!p_huuid.is_null()).then(|| {
+                        std::mem::transmute::<*mut c_void, PfnNvmlDeviceGetHandleByUUID>(p_huuid)
+                    }),
+                    get_uuid: (!p_uuid.is_null())
+                        .then(|| std::mem::transmute::<*mut c_void, PfnNvmlDeviceGetUUID>(p_uuid)),
+                    get_mem: std::mem::transmute::<*mut c_void, PfnNvmlDeviceGetMemoryInfo>(p_mem),
+                    get_clk: (!p_clk.is_null()).then(|| {
+                        std::mem::transmute::<*mut c_void, PfnNvmlDeviceGetClockInfo>(p_clk)
+                    }),
+                    get_pwr: (!p_pwr.is_null()).then(|| {
+                        std::mem::transmute::<*mut c_void, PfnNvmlDeviceGetPowerUsage>(p_pwr)
+                    }),
+                    get_thr: (!p_thr.is_null()).then(|| {
+                        std::mem::transmute::<*mut c_void, PfnNvmlDeviceGetThrottleReasons>(p_thr)
+                    }),
                     get_compute_procs,
                     get_graphics_procs,
                 })

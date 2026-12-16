@@ -475,12 +475,12 @@ pub fn snapshot_cpu_clock() -> Option<ClockSnapshot> {
         let raw = run_powershell(script)?;
         let rest = raw.strip_prefix("CLOCKSNAP|")?;
         let mut it = rest.split('|');
-        return Some(ClockSnapshot {
+        Some(ClockSnapshot {
             current_clock_mhz: it.next()?.parse().ok()?,
             max_clock_mhz: it.next()?.parse().ok()?,
             load_percent: it.next()?.parse().ok(),
             processor_name: it.next_back().unwrap_or_default().trim().to_string(),
-        });
+        })
     }
 
     #[cfg(target_os = "linux")]

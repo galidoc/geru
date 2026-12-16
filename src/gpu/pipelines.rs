@@ -1,6 +1,5 @@
 //! Precompiled SPIR-V compute pipelines and typed push-constant ABIs.
 
-use std::ffi::CStr;
 use std::ptr;
 
 use super::vk_sys::*;
@@ -566,7 +565,7 @@ unsafe fn create_compute_pipelines_batch_with_flags(
         modules.push(module);
     }
 
-    let entry = CStr::from_bytes_with_nul(b"main\0").unwrap();
+    let entry = c"main";
     let infos: Vec<VkComputePipelineCreateInfo> = modules
         .iter()
         .map(|&module| VkComputePipelineCreateInfo {

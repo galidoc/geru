@@ -377,7 +377,7 @@ impl GpuRooflineSpec {
         if self.mem_bus_width_bits >= 1024
             || (self.cc_major == 7 && self.cc_minor == 0)
             || (self.cc_major == 8 && self.cc_minor == 0)
-            || matches!(self.cc_major, 9 | 10 | 11)
+            || matches!(self.cc_major, 9..=11)
         {
             "HBM"
         } else if self.cc_major >= 12 {

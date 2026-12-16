@@ -706,7 +706,7 @@
                 match label {
                     "tier2_only" => assert_eq!(cuda.nvme_stream_layers, 0),
                     "mixed_tier2_tier3" => {
-                        assert!(cuda.pinned_overflow_layers.len() > 0 && cuda.nvme_stream_layers > 0);
+                        assert!(!cuda.pinned_overflow_layers.is_empty() && cuda.nvme_stream_layers > 0);
                     }
                     "tier3_pure_nvme" => assert_eq!(cuda.pinned_overflow_layers.len(), 0),
                     _ => {}

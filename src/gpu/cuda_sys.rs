@@ -917,7 +917,7 @@ impl CudaApi {
             LOG_CAP as *mut c_void,
             err_buf.as_mut_ptr() as *mut c_void,
             LOG_CAP as *mut c_void,
-            1usize as *mut c_void,
+            ptr::without_provenance_mut(1),
             jit_target_sm as *mut c_void,
         ];
         let mut link: CUlinkState = ptr::null_mut();
@@ -942,7 +942,7 @@ impl CudaApi {
                 CU_JIT_INPUT_PTX,
                 ptx_nul.as_ptr() as *const c_void,
                 ptx_len,
-                b"geru_kernels.ptx\0".as_ptr() as *const c_char,
+                c"geru_kernels.ptx".as_ptr(),
                 0,
                 ptr::null_mut(),
                 ptr::null_mut(),

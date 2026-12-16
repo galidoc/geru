@@ -4246,16 +4246,16 @@ fn windows_purge_standby_list() -> bool {
 
     // SAFETY: Each `GetProcAddress` target is a standard Windows API symbol in System32 `advapi32.dll` or `ntdll.dll`.
     unsafe {
-        let Some(p_open_tok) = GetProcAddress(advapi.0, b"OpenProcessToken\0".as_ptr()) else {
+        let Some(p_open_tok) = GetProcAddress(advapi.0, c"OpenProcessToken".as_ptr().cast::<u8>()) else {
             return false;
         };
-        let Some(p_lookup) = GetProcAddress(advapi.0, b"LookupPrivilegeValueA\0".as_ptr()) else {
+        let Some(p_lookup) = GetProcAddress(advapi.0, c"LookupPrivilegeValueA".as_ptr().cast::<u8>()) else {
             return false;
         };
-        let Some(p_adjust) = GetProcAddress(advapi.0, b"AdjustTokenPrivileges\0".as_ptr()) else {
+        let Some(p_adjust) = GetProcAddress(advapi.0, c"AdjustTokenPrivileges".as_ptr().cast::<u8>()) else {
             return false;
         };
-        let Some(p_nt_set) = GetProcAddress(ntdll.0, b"NtSetSystemInformation\0".as_ptr()) else {
+        let Some(p_nt_set) = GetProcAddress(ntdll.0, c"NtSetSystemInformation".as_ptr().cast::<u8>()) else {
             return false;
         };
 
@@ -4276,7 +4276,7 @@ fn windows_purge_standby_list() -> bool {
         };
         if lookup_priv(
             core::ptr::null(),
-            b"SeProfileSingleProcessPrivilege\0".as_ptr(),
+            c"SeProfileSingleProcessPrivilege".as_ptr().cast::<u8>(),
             &mut luid,
         ) == 0
         {

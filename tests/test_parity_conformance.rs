@@ -577,7 +577,7 @@ fn build_synthetic_geru_v2_container_parity(path: &Path) {
 
     let mut tokens = Vec::with_capacity(vocab_size);
     for b in 0..256u32 {
-        let ch = char::from_u32(if b >= 33 && b <= 126 { b } else { b + 256 }).unwrap();
+        let ch = char::from_u32(if (33..=126).contains(&b) { b } else { b + 256 }).unwrap();
         tokens.push(ch.to_string());
     }
     tokens.push("Hello".to_string());

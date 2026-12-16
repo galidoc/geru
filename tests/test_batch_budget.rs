@@ -1378,7 +1378,7 @@ fn test_stream_twin_random_compositions() {
                 lens.push(1 + rng.below(40));
             }
         }
-        if !lens.iter().any(|&l| l == 0) {
+        if !lens.contains(&0) {
             let at = rng.below(lens.len());
             lens[at] = 0; // force at least one empty
         }

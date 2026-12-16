@@ -1454,7 +1454,7 @@ fn validate_1d_f32_desc<'a>(
     mmap: &'a MemoryMappedModel,
     desc: &TensorDesc,
 ) -> Result<&'a [u8], String> {
-    let n = desc.num_elements() as usize;
+    let n = desc.num_elements();
     let slice = mmap.global_tensor_slice(desc).map_err(|e| e.to_string())?;
     let need = match desc.ggml_type {
         GgmlType::F32 => n * 4,
@@ -2126,7 +2126,7 @@ fn write_gguf_geru_atomic_impl<'a>(
     let mut scratch_1d: Vec<u8> = Vec::new();
     for (plan_item, src) in tensor_plans[..global_sources.len()]
         .iter()
-        .zip(global_sources.into_iter())
+        .zip(global_sources)
     {
         let payload: &[u8] = match src {
             GlobalStreamSource::MmapRaw(raw) => raw,

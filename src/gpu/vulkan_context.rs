@@ -506,8 +506,10 @@ impl VulkanContext {
             let mut coop_feat = VkPhysicalDeviceCooperativeMatrixFeaturesKHR::default();
             let mut v13_feat = VkPhysicalDeviceVulkan13Features::default();
             let mut v12_feat = VkPhysicalDeviceVulkan12Features::default();
-            let mut v11_feat = VkPhysicalDeviceVulkan11Features::default();
-            v11_feat.pNext = (&mut v12_feat as *mut VkPhysicalDeviceVulkan12Features) as *mut _;
+            let mut v11_feat = VkPhysicalDeviceVulkan11Features {
+                pNext: (&mut v12_feat as *mut VkPhysicalDeviceVulkan12Features) as *mut _,
+                ..Default::default()
+            };
             v12_feat.pNext = (&mut v13_feat as *mut VkPhysicalDeviceVulkan13Features) as *mut _;
             let mut v13_next: *mut std::ffi::c_void = ptr::null_mut();
             if has_shader_clock_ext {
@@ -906,8 +908,10 @@ impl VulkanContext {
                 en_clock.shaderSubgroupClock = VK_TRUE;
             }
 
-            let mut en_v13 = VkPhysicalDeviceVulkan13Features::default();
-            en_v13.shaderIntegerDotProduct = VK_TRUE;
+            let mut en_v13 = VkPhysicalDeviceVulkan13Features {
+                shaderIntegerDotProduct: VK_TRUE,
+                ..Default::default()
+            };
             if cand.supports_synchronization2 {
                 en_v13.synchronization2 = VK_TRUE;
             }
@@ -933,14 +937,16 @@ impl VulkanContext {
             }
             en_v13.pNext = en_v13_next;
 
-            let mut en_v12 = VkPhysicalDeviceVulkan12Features::default();
-            en_v12.pNext = (&mut en_v13 as *mut VkPhysicalDeviceVulkan13Features) as *mut _;
-            en_v12.storageBuffer8BitAccess = VK_TRUE;
-            en_v12.shaderFloat16 = VK_TRUE;
-            en_v12.shaderInt8 = VK_TRUE;
-            en_v12.scalarBlockLayout = VK_TRUE;
-            en_v12.timelineSemaphore = VK_TRUE;
-            en_v12.bufferDeviceAddress = VK_TRUE;
+            let mut en_v12 = VkPhysicalDeviceVulkan12Features {
+                pNext: (&mut en_v13 as *mut VkPhysicalDeviceVulkan13Features) as *mut _,
+                storageBuffer8BitAccess: VK_TRUE,
+                shaderFloat16: VK_TRUE,
+                shaderInt8: VK_TRUE,
+                scalarBlockLayout: VK_TRUE,
+                timelineSemaphore: VK_TRUE,
+                bufferDeviceAddress: VK_TRUE,
+                ..Default::default()
+            };
             if cand.supports_buffer_int64_atomics {
                 en_v12.shaderBufferInt64Atomics = VK_TRUE;
             }
@@ -952,8 +958,10 @@ impl VulkanContext {
                 en_v12.vulkanMemoryModelDeviceScope = VK_TRUE;
             }
 
-            let mut en_v11 = VkPhysicalDeviceVulkan11Features::default();
-            en_v11.pNext = (&mut en_v12 as *mut VkPhysicalDeviceVulkan12Features) as *mut _;
+            let mut en_v11 = VkPhysicalDeviceVulkan11Features {
+                pNext: (&mut en_v12 as *mut VkPhysicalDeviceVulkan12Features) as *mut _,
+                ..Default::default()
+            };
             if cand.info.has_16bit_storage {
                 en_v11.storageBuffer16BitAccess = VK_TRUE;
             }
@@ -1012,7 +1020,7 @@ impl VulkanContext {
                 Err(e) => {
                     let sym = (inst_fns.get_device_proc_addr)(
                         device,
-                        b"vkDestroyDevice\0".as_ptr() as *const std::ffi::c_char,
+                        c"vkDestroyDevice".as_ptr(),
                     );
                     if !sym.is_null() {
                         let destroy_device: PfnVkDestroyDevice = std::mem::transmute_copy(&sym);

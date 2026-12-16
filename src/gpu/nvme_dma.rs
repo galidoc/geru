@@ -1677,7 +1677,7 @@ mod tests {
     fn nvme_read_exact_at_rejects_overflow_and_oob_without_panicking() {
         let mut path = std::env::temp_dir();
         path.push(format!("geru_nvme_oob_unit_{}.bin", std::process::id()));
-        std::fs::write(&path, &[0xABu8; 4096]).unwrap();
+        std::fs::write(&path, [0xABu8; 4096]).unwrap();
 
         let mut reader = NvmeDirectReader::open(&path).unwrap();
         let mut dst = [0u8; 32];

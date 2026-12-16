@@ -2543,12 +2543,12 @@ pub(super) fn emit_gemm_gate_up_swiglu_i8_tc_impl(
                     p.line(&format!("cvt.rn.f32.s32 %f1, {};", ag));
                     p.line(&format!("selp.f32 %f2, {}, %f1, %p_f32_acc;", rg));
                     p.line(&format!("mul.f32 %f3, %swg{}, %f0;", sw_base + c));
-                    p.line(&format!("mul.f32 %f2, %f2, %f3;"));
+                    p.line("mul.f32 %f2, %f2, %f3;");
 
                     p.line(&format!("cvt.rn.f32.s32 %f1, {};", au));
                     p.line(&format!("selp.f32 %f4, {}, %f1, %p_f32_acc;", ru));
                     p.line(&format!("mul.f32 %f3, %swu{}, %f0;", sw_base + c));
-                    p.line(&format!("mul.f32 %f4, %f4, %f3;"));
+                    p.line("mul.f32 %f4, %f4, %f3;");
 
                     // Activation: Split-K partial passthrough OR SwiGLU vs GeLU-tanh
                     let l_gelu = p.next_lbl(&format!("gelu_{}_{}_{}_{}", tj, ti, row_idx, c));

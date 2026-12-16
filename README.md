@@ -18,7 +18,9 @@ So far, GERu has been officially validated on Windows and Linux (x86-64) with AM
 - [`Qwen/Qwen3-Embedding-4B`](https://huggingface.co/Qwen/Qwen3-Embedding-4B)
 - [`Qwen/Qwen3-Embedding-8B`](https://huggingface.co/Qwen/Qwen3-Embedding-8B)
 
-If you are using one of these setups and want to run these models, GERu is ready to build and use today. Published parity and benchmark tables below were measured on Linux bare-metal and server hosts, while Windows (x86-64) is verified with the same test and parity suite. Other platforms, CPUs, GPUs, and workloads are not officially supported at this stage. Before 1.0, CLI flags, library APIs, and the [`.geru` container format](docs/geru-format.md) may still change as development continues, and we will do our best to document any breaking changes clearly in the [changelog](CHANGELOG.md).
+If you are using one of these setups and want to run these models, GERu is ready to build and use today. Other platforms, CPUs, GPUs, and workloads are not officially supported at this stage. Before 1.0, CLI flags, library APIs, and the [`.geru` container format](docs/geru-format.md) may still change as development continues, and we will do our best to document any breaking changes clearly in the [changelog](CHANGELOG.md).
+
+The parity and benchmark tables below were measured on Linux server hosts (AMD EPYC AVX-512 and an NVIDIA RTX 4090), while Windows (x86-64) is verified with the same test and parity suite. We started on these high-end setups for repeatable timings and fair comparisons against `llama.cpp`, `TEI`, and `vLLM`. Everyday machines without AVX-512 or fast NVMe storage will see higher latencies, and tuned support for broader consumer CPUs and smaller GPUs is on the [roadmap](#roadmap).
 
 ## Parity
 

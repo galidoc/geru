@@ -1320,7 +1320,7 @@ fn test_geru_container_non_finite_kv_array_caps_flags_and_no_clobber() {
     assert!(b.write_atomic_with_overwrite(&dest, false).is_err());
 
     let mut sw = GeruStreamingWriter::begin(&dest, FLAG_TEXT_BACKBONE, MODALITY_TEXT, [0u8; 32], &kv_ok, &plans).unwrap();
-    sw.write_next_tensor("token_embd.weight", &vec![0u8; 8 * 4 * 2])
+    sw.write_next_tensor("token_embd.weight", &[0u8; 8 * 4 * 2])
         .unwrap();
     assert!(sw.finish_with_overwrite(false).is_err());
 

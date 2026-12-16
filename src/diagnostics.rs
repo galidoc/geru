@@ -782,8 +782,8 @@ fn match_inline_path_prefix(rest: &str) -> Option<InlinePathKind> {
         return None;
     }
 
-    if rest.starts_with(r"\\") {
-        if let Some(sep) = parse_unc_tail_sep(&rest[2..]) {
+    if let Some(unc_tail) = rest.strip_prefix(r"\\") {
+        if let Some(sep) = parse_unc_tail_sep(unc_tail) {
             return Some(InlinePathKind::Unc {
                 strip_prefix: 2,
                 primary_sep: sep,
@@ -2560,6 +2560,52 @@ pub fn install_cli_crash_handlers() {
     });
 }
 
+/// Lightweight startup-only host physical RAM probe returning `(avail_gib, total_gib)` without
+/// initializing GPUs or performing working-set mutations.
+pub fn probe_host_ram_gib() -> (f64, f64) {
+    const GIB: f64 = (1024u64 * 1024 * 1024) as f64;
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: `MEMORYSTATUSEX` is zero-initialized with `dwLength` set per Win32 ABI.
+        let mut status: MEMORYSTATUSEX = unsafe { core::mem::zeroed() };
+        status.dwLength = core::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        // SAFETY: `status` is valid stack storage with initialized `dwLength`.
+        if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 {
+            return (
+                status.ullAvailPhys as f64 / GIB,
+                status.ullTotalPhys as f64 / GIB,
+            );
+        }
+        (0.0, 0.0)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let content = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        let parse_kib = |key: &str| -> Option<u64> {
+            for line in content.lines() {
+                if let Some(rest) = line.strip_prefix(key) {
+                    let num = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse::<u64>().ok())?;
+                    return Some(num * 1024);
+                }
+            }
+            None
+        };
+        let total = parse_kib("MemTotal:").unwrap_or(0);
+        let avail = parse_kib("MemAvailable:")
+            .or_else(|| parse_kib("MemFree:"))
+            .unwrap_or(0);
+        (avail as f64 / GIB, total as f64 / GIB)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        (0.0, 0.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2680,52 +2726,6 @@ mod tests {
             assert!(!op.as_str().is_empty());
         }
         assert_eq!(ExecOp::from_u8(255), ExecOp::None);
-    }
-}
-
-/// Lightweight startup-only host physical RAM probe returning `(avail_gib, total_gib)` without
-/// initializing GPUs or performing working-set mutations.
-pub fn probe_host_ram_gib() -> (f64, f64) {
-    const GIB: f64 = (1024u64 * 1024 * 1024) as f64;
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-        // SAFETY: `MEMORYSTATUSEX` is zero-initialized with `dwLength` set per Win32 ABI.
-        let mut status: MEMORYSTATUSEX = unsafe { core::mem::zeroed() };
-        status.dwLength = core::mem::size_of::<MEMORYSTATUSEX>() as u32;
-        // SAFETY: `status` is valid stack storage with initialized `dwLength`.
-        if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 {
-            return (
-                status.ullAvailPhys as f64 / GIB,
-                status.ullTotalPhys as f64 / GIB,
-            );
-        }
-        (0.0, 0.0)
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let content = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-        let parse_kib = |key: &str| -> Option<u64> {
-            for line in content.lines() {
-                if let Some(rest) = line.strip_prefix(key) {
-                    let num = rest
-                        .split_whitespace()
-                        .next()
-                        .and_then(|s| s.parse::<u64>().ok())?;
-                    return Some(num * 1024);
-                }
-            }
-            None
-        };
-        let total = parse_kib("MemTotal:").unwrap_or(0);
-        let avail = parse_kib("MemAvailable:")
-            .or_else(|| parse_kib("MemFree:"))
-            .unwrap_or(0);
-        (avail as f64 / GIB, total as f64 / GIB)
-    }
-    #[cfg(not(any(windows, target_os = "linux")))]
-    {
-        (0.0, 0.0)
     }
 }
 

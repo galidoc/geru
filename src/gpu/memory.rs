@@ -32,11 +32,11 @@ fn resolve_prefetch_virtual_memory() -> Option<PfnPrefetchVirtualMemory> {
     // SAFETY: `kernel32.dll` stays loaded for the process lifetime and string literals are NUL-terminated.
     let addr = *PFN.get_or_init(|| unsafe {
         use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-        let h = GetModuleHandleA(b"kernel32.dll\0".as_ptr());
+        let h = GetModuleHandleA(c"kernel32.dll".as_ptr().cast::<u8>());
         if h.is_null() {
             return None;
         }
-        GetProcAddress(h, b"PrefetchVirtualMemory\0".as_ptr()).map(|f| f as usize)
+        GetProcAddress(h, c"PrefetchVirtualMemory".as_ptr().cast::<u8>()).map(|f| f as usize)
     });
     // SAFETY: resolved directly from `kernel32.dll!PrefetchVirtualMemory` matching Win32 ABI.
     addr.map(|p| unsafe { std::mem::transmute::<usize, PfnPrefetchVirtualMemory>(p) })

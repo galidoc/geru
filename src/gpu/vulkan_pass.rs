@@ -56,7 +56,7 @@ impl VulkanGpuEngine {
         n1_target_opt: Option<usize>,
         prefix_cache_capture: Option<&mut PinnedPrefixKvCache>,
         prefix_cache_inject: Option<&PinnedPrefixKvCache>,
-        mut profile_out: Option<&mut Vec<LayerCycleProfile>>,
+        profile_out: Option<&mut Vec<LayerCycleProfile>>,
     ) -> Result<(Vec<f32>, Option<Vec<f32>>), GeruError> {
         let _env_guard = crate::geru_env::PassEnvGuard::enter();
         let ctx_arc = self.ctx.clone();
@@ -1455,7 +1455,7 @@ impl VulkanGpuEngine {
             };
 
             if let (Some(prof_dst), Some(ref mut gpu_prof)) =
-                (profile_out.as_deref_mut(), self.profiler.as_mut())
+                (profile_out, self.profiler.as_mut())
             {
                 let tsc_ghz = crate::telemetry::estimate_cpu_freq_ghz();
                 let dma_ns = self

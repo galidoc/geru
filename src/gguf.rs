@@ -2158,7 +2158,7 @@ impl GgufModel {
         match val_type {
             0 | 1 | 7 => Ok(1),
             2 | 3 => Ok(2),
-            4 | 5 | 6 => Ok(4),
+            4..=6 => Ok(4),
             8 | 10 | 11 | 12 => Ok(8),
             9 => Ok(12),
             _ => Err(GeruError::GgufParseError(format!(
