@@ -3,7 +3,7 @@ members = ["crates/geru-format", "tools/geru-pack"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.6"
+version = "0.1.7"
 
 [package]
 name = "geru"

@@ -4,6 +4,15 @@ Notable changes to GERu are recorded here. This project follows [Semantic Versio
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-17
+
+No compute or accuracy changes; published `0.1.0` parity and benchmark results still apply.
+
+### Changed
+
+- Tightened `geru-format` GPU transform role-list metadata validation against duplicate, empty, or disallowed entries and sanitized role names in error messages.
+- Synced clippy cleanups across Vulkan, CUDA, runtime diagnostics, benchmark and parity binaries, and integration tests, and clarified benchmark host context in the README.
+
 ## [0.1.6] - 2026-12-15
 
 No compute or accuracy changes; published `0.1.0` parity and benchmark results still apply.
@@ -68,7 +77,8 @@ Initial public pre-release.
 - `geru-pack` offline tool for converting local HuggingFace model directories into `.geru` files, along with `inspect`, `verify`, and `compare` commands.
 - Validated support on Windows and Linux (x86-64) with AMD AVX-512 CPUs and NVIDIA CUDA (RTX 4090, using a standard NVIDIA driver with no CUDA Toolkit needed to build) across `microsoft/harrier-oss-v1-0.6b`, `Qwen/Qwen3-Embedding-4B`, and `Qwen/Qwen3-Embedding-8B`.
 
-[Unreleased]: https://github.com/galidoc/geru/compare/v0.1.6...HEAD
+[Unreleased]: https://github.com/galidoc/geru/compare/v0.1.7...HEAD
+[0.1.7]: https://github.com/galidoc/geru/releases/tag/v0.1.7
 [0.1.6]: https://github.com/galidoc/geru/releases/tag/v0.1.6
 [0.1.5]: https://github.com/galidoc/geru/releases/tag/v0.1.5
 [0.1.4]: https://github.com/galidoc/geru/releases/tag/v0.1.4
