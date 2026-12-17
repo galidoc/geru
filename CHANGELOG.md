@@ -4,6 +4,12 @@ Notable changes to GERu are recorded here. This project follows [Semantic Versio
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-18
+
+### Added
+
+- Added the `rmsnorm_quant_q8_1_h2p` two-pass RMSNorm quantization shader variant for wider hidden sizes, along with updated precompiled SPIR-V binaries and `SHA256SUMS`.
+
 ## [0.1.7] - 2026-12-17
 
 No compute or accuracy changes; published `0.1.0` parity and benchmark results still apply.
@@ -77,7 +83,8 @@ Initial public pre-release.
 - `geru-pack` offline tool for converting local HuggingFace model directories into `.geru` files, along with `inspect`, `verify`, and `compare` commands.
 - Validated support on Windows and Linux (x86-64) with AMD AVX-512 CPUs and NVIDIA CUDA (RTX 4090, using a standard NVIDIA driver with no CUDA Toolkit needed to build) across `microsoft/harrier-oss-v1-0.6b`, `Qwen/Qwen3-Embedding-4B`, and `Qwen/Qwen3-Embedding-8B`.
 
-[Unreleased]: https://github.com/galidoc/geru/compare/v0.1.7...HEAD
+[Unreleased]: https://github.com/galidoc/geru/compare/v0.1.8...HEAD
+[0.1.8]: https://github.com/galidoc/geru/releases/tag/v0.1.8
 [0.1.7]: https://github.com/galidoc/geru/releases/tag/v0.1.7
 [0.1.6]: https://github.com/galidoc/geru/releases/tag/v0.1.6
 [0.1.5]: https://github.com/galidoc/geru/releases/tag/v0.1.5
