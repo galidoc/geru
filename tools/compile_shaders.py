@@ -14,6 +14,13 @@ SHADERS_DIR = REPO_ROOT / "src" / "gpu" / "shaders"
 SPV_DIR = SHADERS_DIR / "spv"
 SHA256SUMS_PATH = SPV_DIR / "SHA256SUMS"
 
+EXTRA_VARIANTS: dict[str, list[tuple[str, list[str]]]] = {
+    "rmsnorm_quant_q8_1.comp": [
+        ("rmsnorm_quant_q8_1", []),
+        ("rmsnorm_quant_q8_1_h2p", ["-DENABLE_FWHT_2PASS=1"]),
+    ],
+}
+
 COOPMAT_VARIANTS: dict[str, list[tuple[str, list[str]]]] = {
     "gemm_tetrad_coopmat.comp": [
         ("gemm_tetrad_coopmat_m32", ["-DBM=32u", "-DBN=32u", "-DBK=64u", "-DWARPS_M=2u", "-DWARPS_N=2u"]),
@@ -56,25 +63,31 @@ def compile_one(
     defines: list[str],
 ) -> None:
     raw_spv = SPV_DIR / f"{out_stem}.raw.spv"
+    tmp_spv = SPV_DIR / f"{out_stem}.tmp.spv"
     out_spv = SPV_DIR / f"{out_stem}.spv"
 
-    subprocess.run(
-        [glslc, "--target-env=vulkan1.3", "-O", *defines, str(src), "-o", str(raw_spv)],
-        check=True,
-    )
-    if spirv_opt:
+    try:
         subprocess.run(
-            [spirv_opt, "-O", str(raw_spv), "-o", str(out_spv)],
+            [glslc, "--target-env=vulkan1.3", "-O", *defines, str(src), "-o", str(raw_spv)],
             check=True,
         )
-        raw_spv.unlink(missing_ok=True)
-    else:
-        raw_spv.replace(out_spv)
+        if spirv_opt:
+            subprocess.run(
+                [spirv_opt, "-O", str(raw_spv), "-o", str(tmp_spv)],
+                check=True,
+            )
+            raw_spv.unlink(missing_ok=True)
+        else:
+            raw_spv.replace(tmp_spv)
 
-    subprocess.run(
-        [spirv_val, "--target-env", "vulkan1.3", str(out_spv)],
-        check=True,
-    )
+        subprocess.run(
+            [spirv_val, "--target-env", "vulkan1.3", str(tmp_spv)],
+            check=True,
+        )
+        tmp_spv.replace(out_spv)
+    finally:
+        raw_spv.unlink(missing_ok=True)
+        tmp_spv.unlink(missing_ok=True)
     print(f"[SPV OK] {src.name} ({' '.join(defines) or 'default'}) -> {out_spv.relative_to(REPO_ROOT)} ({out_spv.stat().st_size} B)")
 
 
@@ -206,6 +219,9 @@ def main() -> int:
                     f"{out_stem}_clk",
                     [*defines, "-DSHADER_CLOCK_PROFILE=1"],
                 )
+        elif src.name in EXTRA_VARIANTS:
+            for out_stem, defines in EXTRA_VARIANTS[src.name]:
+                compile_one(glslc, spirv_opt, spirv_val, src, out_stem, defines)
         else:
             compile_one(glslc, spirv_opt, spirv_val, src, src.stem, [])
 
