@@ -1598,12 +1598,30 @@ impl CudaGpuEngine {
         }
 
         let cur_transient = self.scratch.capacity_transient_tokens;
-        let f16_stage_bytes = (req_transient_tokens as u64)
-            .saturating_mul(self.d_ffn as u64)
-            .saturating_mul(2)
-            .saturating_add((req_transient_tokens as u64).saturating_mul(4))
-            .saturating_add(256);
-        let need_ffn_f32 = self.fwht_wdown_2pass && f16_stage_bytes > self.splitk_partial_buf.bytes;
+        let imma_per_row = self.effective_imma_per_row();
+        let all_row_m128_gu = imma_per_row
+            && req_transient_tokens >= 64
+            && self.d_ffn > 64
+            && (self.d_ffn % 128 == 0)
+            && !self.layer_plans.is_empty()
+            && self.layer_plans.iter().all(|p| {
+                p.gate_up_twin.is_none()
+                    && p.gate.kind == GpuWeightKind::GpuTcI8Row
+                    && p.up.kind == GpuWeightKind::GpuTcI8Row
+            });
+        let wdown_p2_need_bytes = if all_row_m128_gu {
+            (req_transient_tokens as u64)
+                .saturating_mul(self.d_ffn as u64)
+                .saturating_mul(2)
+                .saturating_add((req_transient_tokens as u64).saturating_mul(4))
+                .saturating_add(256)
+        } else {
+            (req_transient_tokens as u64)
+                .saturating_mul(self.d_ffn as u64)
+                .saturating_mul(4)
+        };
+        let need_ffn_f32 =
+            self.fwht_wdown_2pass && wdown_p2_need_bytes > self.splitk_partial_buf.bytes;
         let need_flag_upgrade = (need_x_collapse && !self.scratch_flags.need_x_collapse)
             || (need_q_u && !self.scratch_flags.need_q_u)
             || (need_attn_weights && !self.scratch_flags.need_attn_weights)

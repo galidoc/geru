@@ -20,6 +20,46 @@ use crate::types::DevicePreference;
 use super::config::{EngineConfig, FlopCounter, GeruEngine, PinnedLayerNorms, compute_cpu_layer_bytes, enc_globals_f32_elems, estimate_pinned_norms_ram_bytes, rowq8_enabled, rowq8_for, validate_container_layout_compat};
 use super::encoder::{extract_all_pinned_norms_and_encoder_globals_with_cap};
 
+fn validate_cpu_hadamard_2pass(
+    gpu_transform: &geru_format::GpuTransformSpec,
+    hp: &crate::gguf::ModelHyperparams,
+) -> Result<(), GeruError> {
+    if gpu_transform.has_hadamard_2pass_role("wdown") {
+        return Err(GeruError::InvalidConfig(
+            "2-pass Hadamard W_down .geru containers require CUDA (CPU fallback is not supported for gpu.hadamard_2pass_roles containing 'wdown')"
+                .to_string(),
+        ));
+    }
+    let d_model = hp.embedding_length;
+    let q_dim = hp.head_count.saturating_mul(hp.head_dim);
+    let fwht_qkv_2p = gpu_transform.has_hadamard_2pass_role("qkv");
+    let fwht_wo_2p = gpu_transform.has_hadamard_2pass_role("wo");
+    let fwht_gu_2p = gpu_transform.has_hadamard_2pass_role("gate_up");
+    if (fwht_qkv_2p || fwht_gu_2p) && hp.use_layer_norm {
+        return Err(GeruError::InvalidConfig(
+            "2-pass Hadamard on 'qkv'/'gate_up' is unsupported with LayerNorm".to_string(),
+        ));
+    }
+    if (fwht_qkv_2p || fwht_gu_2p) && (!(256..=4096).contains(&d_model) || !d_model.is_multiple_of(128))
+    {
+        return Err(GeruError::InvalidConfig(format!(
+            "2-pass Hadamard on 'qkv'/'gate_up' requires 256 <= d_model <= 4096 and d_model % 128 == 0, got {}",
+            d_model
+        )));
+    }
+    if fwht_wo_2p
+        && (!hp.head_dim.is_multiple_of(128)
+            || !(256..=4096).contains(&q_dim)
+            || !q_dim.is_multiple_of(128))
+    {
+        return Err(GeruError::InvalidConfig(format!(
+            "2-pass Hadamard on 'wo' requires head_dim % 128 == 0 and 256 <= q_dim <= 4096 (q_dim % 128 == 0), got head_dim={} q_dim={}",
+            hp.head_dim, q_dim
+        )));
+    }
+    Ok(())
+}
+
 impl GeruEngine {
     /// Opens an unmodified GGUF or standalone `.geru` model file and initializes all runtime buffers and tables.
     pub fn open<P: AsRef<Path>>(model_path: P, config: EngineConfig) -> Result<Self, GeruError> {
@@ -463,6 +503,9 @@ impl GeruEngine {
             let gpu_transform = geru_format::GpuTransformSpec::from_kv_map(view.kv())
                 .map_err(|e| GeruError::Custom(format!("[GERU-SECURITY] {}", e)))?;
             let mut model = GgufModel::from_geru_view(&view)?;
+            if effective_device == DevicePreference::Cpu {
+                validate_cpu_hadamard_2pass(&gpu_transform, &model.hyperparams)?;
+            }
             if build_cpu_views {
                 model.synthesize_cpu_gate_up_from_twins_for_view(&view)?;
             }
@@ -630,15 +673,7 @@ impl GeruEngine {
             }
 
             let gpu = match effective_device {
-                DevicePreference::Cpu => {
-                    if gpu_transform.has_hadamard_2pass_role("wdown") {
-                        return Err(GeruError::InvalidConfig(
-                            "2-pass Hadamard W_down .geru containers require CUDA (CPU fallback is not supported for gpu.hadamard_2pass_roles containing 'wdown')"
-                                .to_string(),
-                        ));
-                    }
-                    None
-                }
+                DevicePreference::Cpu => None,
                 DevicePreference::Gpu | DevicePreference::Cuda | DevicePreference::Vulkan => {
                     let gpu_engine = crate::gpu::GpuEngine::try_new_with_options_ex(
                         &model,
@@ -719,6 +754,7 @@ impl GeruEngine {
                             if crate::geru_env::gpu_verbose() {
                                 eprintln!("[GERU-GPU] Auto fallback to CPU for .geru ({})", e);
                             }
+                            validate_cpu_hadamard_2pass(&gpu_transform, &model.hyperparams)?;
                             model.synthesize_cpu_gate_up_from_twins_for_view(&view)?;
                             let cpu_plan = solve_cpu_plan(&model.layers, cache_opt.as_deref())?;
                             let cpu_cache =
@@ -754,13 +790,6 @@ impl GeruEngine {
             } else {
                 None
             };
-
-            if gpu.is_none() && gpu_transform.has_hadamard_2pass_role("wdown") {
-                return Err(GeruError::InvalidConfig(
-                    "2-pass Hadamard W_down .geru containers require CUDA (CPU fallback is not supported for gpu.hadamard_2pass_roles containing 'wdown')"
-                        .to_string(),
-                ));
-            }
 
             let cpu_scratch_reserved_bytes = if gpu.is_none() { scratch_bytes } else { 0 };
             (

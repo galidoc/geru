@@ -934,7 +934,7 @@ impl CudaGpuEngine {
             let mut fa_flags = 32u32 | if use_f16_q { 512u32 } else { 0u32 }; // kv_is_f16 | q_is_f16
             if fa_fuses_o_i8 {
                 fa_flags |= 64u32; // write_i8_g128 directly into attn_out_bda
-            } else if imma_per_row {
+            } else if imma_per_row && !self.fwht_wo_2pass {
                 fa_flags |= 16u32; // write_f16 into attn_out_bda (halves FA-O write + attn_out_quant read)
             } else {
                 fa_flags |= 1u32; // write_f32 into attn_out_bda (exact before attn_out_quant)
@@ -1320,7 +1320,11 @@ impl CudaGpuEngine {
         } else {
             let (qdim_norm_bit, qdim_gemm_flags, _, _) =
                 imma_act_flags_for_k(self.q_dim, imma_per_row);
-            let x_f16_bit = if imma_per_row { 1024u32 } else { 0u32 };
+            let x_f16_bit = if imma_per_row && !self.fwht_wo_2pass {
+                1024u32
+            } else {
+                0u32
+            };
             let wo_p2_bit = if self.fwht_wo_2pass { 65536u32 } else { 0u32 };
             self.dispatch_rmsnorm(
                 stream,
