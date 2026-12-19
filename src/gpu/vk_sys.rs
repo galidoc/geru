@@ -67,6 +67,9 @@ pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES: u32 = 49;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES: u32 = 50;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: u32 = 51;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES: u32 = 53;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES: u32 = 1000225000;
+pub const VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO: u32 =
+    1000225001;
 pub const VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO: u32 = 1000060000;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: u32 = 1000059000;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2: u32 = 1000059001;
@@ -90,6 +93,7 @@ pub const VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INTERNAL_REPRESENTATION_KHR: u32
 
 pub const VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR: VkFlags = 0x0000_0040;
 pub const VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR: VkFlags = 0x0000_0080;
+pub const VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT: VkFlags = 0x0000_0002;
 pub const VK_MAX_DESCRIPTION_SIZE: usize = 256;
 
 pub const VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR: u32 = 0;
@@ -566,6 +570,36 @@ impl Default for VkPhysicalDeviceVulkan13Features {
         s.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
         s
     }
+}
+
+#[repr(C)]
+pub struct VkPhysicalDeviceSubgroupSizeControlProperties {
+    pub sType: u32,
+    pub pNext: *mut c_void,
+    pub minSubgroupSize: u32,
+    pub maxSubgroupSize: u32,
+    pub maxComputeWorkgroupSubgroups: u32,
+    pub requiredSubgroupSizeStages: VkFlags,
+}
+
+impl Default for VkPhysicalDeviceSubgroupSizeControlProperties {
+    fn default() -> Self {
+        Self {
+            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES,
+            pNext: ptr::null_mut(),
+            minSubgroupSize: 0,
+            maxSubgroupSize: 0,
+            maxComputeWorkgroupSubgroups: 0,
+            requiredSubgroupSizeStages: 0,
+        }
+    }
+}
+
+#[repr(C)]
+pub struct VkPipelineShaderStageRequiredSubgroupSizeCreateInfo {
+    pub sType: u32,
+    pub pNext: *const c_void,
+    pub requiredSubgroupSize: u32,
 }
 
 #[repr(C)]

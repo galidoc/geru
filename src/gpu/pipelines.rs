@@ -5,6 +5,7 @@ use std::ptr;
 use super::vk_sys::*;
 
 const SPV_RMSNORM_QUANT_Q8_1: &[u8] = include_bytes!("shaders/spv/rmsnorm_quant_q8_1.spv");
+const SPV_RMSNORM_QUANT_Q8_1_H2P: &[u8] = include_bytes!("shaders/spv/rmsnorm_quant_q8_1_h2p.spv");
 const SPV_GEMV_TETRAD_DP4A: &[u8] = include_bytes!("shaders/spv/gemv_tetrad_dp4a.spv");
 const SPV_GEMM_TETRAD_DP4A_TILED: &[u8] = include_bytes!("shaders/spv/gemm_tetrad_dp4a_tiled.spv");
 const SPV_GEMM_QKV_TETRAD_DP4A: &[u8] = include_bytes!("shaders/spv/gemm_qkv_tetrad_dp4a.spv");
@@ -349,6 +350,7 @@ pub struct ComputePipelines {
     pub layout: VkPipelineLayout,
     pub cache: VkPipelineCache,
     pub rmsnorm_quant_q8_1: VkPipeline,
+    pub rmsnorm_quant_q8_1_h2p: VkPipeline,
     pub gemv_tetrad_dp4a: VkPipeline,
     pub gemm_tetrad_dp4a_tiled: VkPipeline,
     pub gemm_qkv_tetrad_dp4a: VkPipeline,
@@ -439,6 +441,8 @@ impl ClockComputePipelines {
         fns: &DeviceFns,
         base: &ComputePipelines,
         enable_imma: bool,
+        pin_subgroup_32: bool,
+        require_full_subgroups: bool,
     ) -> Result<Self, String> {
         let specs = Self::pipeline_specs(enable_imma);
         // SAFETY: Caller guarantees valid `device`, `fns`, `base.layout`, and `base.cache`.
@@ -450,6 +454,8 @@ impl ClockComputePipelines {
                 base.cache,
                 &specs,
                 0,
+                pin_subgroup_32,
+                require_full_subgroups,
             )?
         };
         Ok(Self {
@@ -525,6 +531,8 @@ unsafe fn create_compute_pipelines_batch_with_flags(
     cache: VkPipelineCache,
     specs: &[(&[u8], &str)],
     pipeline_flags: VkFlags,
+    pin_subgroup_32: bool,
+    require_full_subgroups: bool,
 ) -> Result<Vec<VkPipeline>, String> {
     if specs.is_empty() {
         return Ok(Vec::new());
@@ -566,6 +574,21 @@ unsafe fn create_compute_pipelines_batch_with_flags(
     }
 
     let entry = c"main";
+    let req_sg = VkPipelineShaderStageRequiredSubgroupSizeCreateInfo {
+        sType: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+        pNext: ptr::null(),
+        requiredSubgroupSize: 32,
+    };
+    let stage_pnext: *const std::ffi::c_void = if pin_subgroup_32 {
+        (&req_sg as *const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo) as *const _
+    } else {
+        ptr::null()
+    };
+    let stage_flags: VkFlags = if pin_subgroup_32 && require_full_subgroups {
+        VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT
+    } else {
+        0
+    };
     let infos: Vec<VkComputePipelineCreateInfo> = modules
         .iter()
         .map(|&module| VkComputePipelineCreateInfo {
@@ -574,8 +597,8 @@ unsafe fn create_compute_pipelines_batch_with_flags(
             flags: pipeline_flags,
             stage: VkPipelineShaderStageCreateInfo {
                 sType: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                pNext: ptr::null(),
-                flags: 0,
+                pNext: stage_pnext,
+                flags: stage_flags,
                 stage: VK_SHADER_STAGE_COMPUTE_BIT,
                 module,
                 pName: entry.as_ptr(),
@@ -588,7 +611,7 @@ unsafe fn create_compute_pipelines_batch_with_flags(
         .collect();
 
     let mut out = vec![ptr::null_mut(); infos.len()];
-    // SAFETY: `infos` references live `modules` and NUL-terminated `entry`; `out` has `infos.len()` slots.
+    // SAFETY: `infos` references live `modules`, NUL-terminated `entry`, and stack-pinned `req_sg`; `out` has `infos.len()` slots.
     let res = unsafe {
         let r = (fns.create_compute_pipelines)(
             device,
@@ -617,8 +640,15 @@ unsafe fn create_compute_pipelines_batch_with_flags(
     Ok(out)
 }
 
+/// Static workgroup shared memory footprint (bytes) required by `rmsnorm_quant_q8_1_h2p.spv`.
+pub const RMSNORM_H2P_SHARED_MEM_BYTES: u32 = 16_904;
+
 impl ComputePipelines {
-    pub fn pipeline_specs(enable_coopmat: bool, enable_imma: bool) -> Vec<(&'static [u8], &'static str)> {
+    pub fn pipeline_specs(
+        enable_coopmat: bool,
+        enable_imma: bool,
+        enable_h2p: bool,
+    ) -> Vec<(&'static [u8], &'static str)> {
         let mut specs: Vec<(&'static [u8], &'static str)> = vec![
             (SPV_RMSNORM_QUANT_Q8_1, "rmsnorm_quant_q8_1"),
             (SPV_GEMV_TETRAD_DP4A, "gemv_tetrad_dp4a"),
@@ -632,6 +662,9 @@ impl ComputePipelines {
             (SPV_FLASH_ATTN_GQA, "flash_attn_gqa"),
             (SPV_POOL_NORM_L2, "pool_norm_l2"),
         ];
+        if enable_h2p {
+            specs.push((SPV_RMSNORM_QUANT_Q8_1_H2P, "rmsnorm_quant_q8_1_h2p"));
+        }
         if enable_coopmat {
             specs.extend_from_slice(&[
                 (SPV_GEMM_TETRAD_COOPMAT_M32, "gemm_tetrad_coopmat_m32"),
@@ -665,6 +698,9 @@ impl ComputePipelines {
         fns: &DeviceFns,
         enable_coopmat: bool,
         enable_imma: bool,
+        enable_h2p: bool,
+        pin_subgroup_32: bool,
+        require_full_subgroups: bool,
     ) -> Result<Self, String> {
         // SAFETY: Caller guarantees valid `device` and loaded `fns`; all create-info structs live on stack.
         unsafe {
@@ -704,7 +740,7 @@ impl ComputePipelines {
             return Err(e);
         }
 
-        let specs = Self::pipeline_specs(enable_coopmat, enable_imma);
+        let specs = Self::pipeline_specs(enable_coopmat, enable_imma, enable_h2p);
 
         let created = match create_compute_pipelines_batch_with_flags(
             device,
@@ -713,6 +749,8 @@ impl ComputePipelines {
             cache,
             &specs,
             0,
+            pin_subgroup_32,
+            require_full_subgroups,
         ) {
             Ok(v) => v,
             Err(e) => {
@@ -722,37 +760,74 @@ impl ComputePipelines {
             }
         };
 
+        let mut idx = 0usize;
+        let mut next = || {
+            let p = created[idx];
+            idx += 1;
+            p
+        };
+        let rmsnorm_quant_q8_1 = next();
+        let gemv_tetrad_dp4a = next();
+        let gemm_tetrad_dp4a_tiled = next();
+        let gemm_qkv_tetrad_dp4a = next();
+        let gemm_gate_up_swiglu_dp4a = next();
+        let gemv_gate_up_swiglu_dp4a = next();
+        let gguf_fallback_gemm = next();
+        let gate_up_swiglu_fused = next();
+        let qknorm_rope_hm_pack = next();
+        let flash_attn_gqa = next();
+        let pool_norm_l2 = next();
+        let rmsnorm_quant_q8_1_h2p = if enable_h2p { next() } else { ptr::null_mut() };
+
         let imma_active = enable_coopmat && enable_imma;
-        let imma_base = 20usize;
+        let gemm_tetrad_coopmat_m32 = if enable_coopmat { next() } else { ptr::null_mut() };
+        let gemm_tetrad_coopmat_m64 = if enable_coopmat { next() } else { ptr::null_mut() };
+        let gemm_qkv_tetrad_coopmat_m32 = if enable_coopmat { next() } else { ptr::null_mut() };
+        let gemm_qkv_tetrad_coopmat_m64 = if enable_coopmat { next() } else { ptr::null_mut() };
+        let gemm_gate_up_swiglu_coopmat_m32 = if enable_coopmat { next() } else { ptr::null_mut() };
+        let gemm_gate_up_swiglu_coopmat_m64 = if enable_coopmat { next() } else { ptr::null_mut() };
+        let flash_attn_gqa_coopmat_d128 = if enable_coopmat { next() } else { ptr::null_mut() };
+        let flash_attn_gqa_coopmat_d128_w2 = if enable_coopmat { next() } else { ptr::null_mut() };
+        let flash_attn_gqa_coopmat_d256 = if enable_coopmat { next() } else { ptr::null_mut() };
+
+        let gemm_i8_imma_m32 = if imma_active { next() } else { ptr::null_mut() };
+        let gemm_i8_imma_m64 = if imma_active { next() } else { ptr::null_mut() };
+        let gemm_qkv_i8_imma_m32 = if imma_active { next() } else { ptr::null_mut() };
+        let gemm_qkv_i8_imma_m64 = if imma_active { next() } else { ptr::null_mut() };
+        let gemm_gate_up_swiglu_i8_imma_m32 = if imma_active { next() } else { ptr::null_mut() };
+        let gemm_gate_up_swiglu_i8_imma_m64 = if imma_active { next() } else { ptr::null_mut() };
+        debug_assert_eq!(idx, created.len());
+
         Ok(Self {
             layout,
             cache,
-            rmsnorm_quant_q8_1: created[0],
-            gemv_tetrad_dp4a: created[1],
-            gemm_tetrad_dp4a_tiled: created[2],
-            gemm_qkv_tetrad_dp4a: created[3],
-            gemm_gate_up_swiglu_dp4a: created[4],
-            gemv_gate_up_swiglu_dp4a: created[5],
-            gguf_fallback_gemm: created[6],
-            gate_up_swiglu_fused: created[7],
-            qknorm_rope_hm_pack: created[8],
-            flash_attn_gqa: created[9],
-            pool_norm_l2: created[10],
-            gemm_tetrad_coopmat_m32: if enable_coopmat { created[11] } else { ptr::null_mut() },
-            gemm_tetrad_coopmat_m64: if enable_coopmat { created[12] } else { ptr::null_mut() },
-            gemm_qkv_tetrad_coopmat_m32: if enable_coopmat { created[13] } else { ptr::null_mut() },
-            gemm_qkv_tetrad_coopmat_m64: if enable_coopmat { created[14] } else { ptr::null_mut() },
-            gemm_gate_up_swiglu_coopmat_m32: if enable_coopmat { created[15] } else { ptr::null_mut() },
-            gemm_gate_up_swiglu_coopmat_m64: if enable_coopmat { created[16] } else { ptr::null_mut() },
-            flash_attn_gqa_coopmat_d128: if enable_coopmat { created[17] } else { ptr::null_mut() },
-            flash_attn_gqa_coopmat_d128_w2: if enable_coopmat { created[18] } else { ptr::null_mut() },
-            flash_attn_gqa_coopmat_d256: if enable_coopmat { created[19] } else { ptr::null_mut() },
-            gemm_i8_imma_m32: if imma_active { created[imma_base] } else { ptr::null_mut() },
-            gemm_i8_imma_m64: if imma_active { created[imma_base + 1] } else { ptr::null_mut() },
-            gemm_qkv_i8_imma_m32: if imma_active { created[imma_base + 2] } else { ptr::null_mut() },
-            gemm_qkv_i8_imma_m64: if imma_active { created[imma_base + 3] } else { ptr::null_mut() },
-            gemm_gate_up_swiglu_i8_imma_m32: if imma_active { created[imma_base + 4] } else { ptr::null_mut() },
-            gemm_gate_up_swiglu_i8_imma_m64: if imma_active { created[imma_base + 5] } else { ptr::null_mut() },
+            rmsnorm_quant_q8_1,
+            rmsnorm_quant_q8_1_h2p,
+            gemv_tetrad_dp4a,
+            gemm_tetrad_dp4a_tiled,
+            gemm_qkv_tetrad_dp4a,
+            gemm_gate_up_swiglu_dp4a,
+            gemv_gate_up_swiglu_dp4a,
+            gguf_fallback_gemm,
+            gate_up_swiglu_fused,
+            qknorm_rope_hm_pack,
+            flash_attn_gqa,
+            pool_norm_l2,
+            gemm_tetrad_coopmat_m32,
+            gemm_tetrad_coopmat_m64,
+            gemm_qkv_tetrad_coopmat_m32,
+            gemm_qkv_tetrad_coopmat_m64,
+            gemm_gate_up_swiglu_coopmat_m32,
+            gemm_gate_up_swiglu_coopmat_m64,
+            flash_attn_gqa_coopmat_d128,
+            flash_attn_gqa_coopmat_d128_w2,
+            flash_attn_gqa_coopmat_d256,
+            gemm_i8_imma_m32,
+            gemm_i8_imma_m64,
+            gemm_qkv_i8_imma_m32,
+            gemm_qkv_i8_imma_m64,
+            gemm_gate_up_swiglu_i8_imma_m32,
+            gemm_gate_up_swiglu_i8_imma_m64,
         })
         }
     }
@@ -770,6 +845,9 @@ impl ComputePipelines {
         fns: &DeviceFns,
         enable_coopmat: bool,
         enable_imma: bool,
+        enable_h2p: bool,
+        pin_subgroup_32: bool,
+        require_full_subgroups: bool,
     ) -> Result<Vec<PipelineIsaStats>, String> {
         let Some(get_props) = fns.get_pipeline_executable_properties_khr else {
             return Err("VK_KHR_pipeline_executable_properties: vkGetPipelineExecutablePropertiesKHR unavailable".to_string());
@@ -779,7 +857,7 @@ impl ComputePipelines {
         };
         let get_reprs = fns.get_pipeline_executable_internal_representations_khr;
 
-        let specs = Self::pipeline_specs(enable_coopmat, enable_imma);
+        let specs = Self::pipeline_specs(enable_coopmat, enable_imma, enable_h2p);
         let full_flags = VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR
             | VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
         // SAFETY: `device`, `fns`, and `self.layout` are valid per caller contract.
@@ -791,6 +869,8 @@ impl ComputePipelines {
                 ptr::null_mut(),
                 &specs,
                 full_flags,
+                pin_subgroup_32,
+                require_full_subgroups,
             )
         } {
             Ok(v) => (v, true),
@@ -804,6 +884,8 @@ impl ComputePipelines {
                         ptr::null_mut(),
                         &specs,
                         VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR,
+                        pin_subgroup_32,
+                        require_full_subgroups,
                     )?
                 };
                 (v, false)
@@ -1093,6 +1175,7 @@ impl ComputePipelines {
         unsafe {
             for p in [
                 &mut self.rmsnorm_quant_q8_1,
+                &mut self.rmsnorm_quant_q8_1_h2p,
                 &mut self.gemv_tetrad_dp4a,
                 &mut self.gemm_tetrad_dp4a_tiled,
                 &mut self.gemm_qkv_tetrad_dp4a,

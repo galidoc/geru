@@ -269,6 +269,9 @@ pub struct VulkanGpuEngine {
     pub fwht_wo: bool,
     pub fwht_gate_up: bool,
     pub fwht_wdown: bool,
+    pub fwht_qkv_2pass: bool,
+    pub fwht_wo_2pass: bool,
+    pub fwht_gate_up_2pass: bool,
     pub fast_per_row: bool,
     pub all_weights_i8_row: bool,
 
@@ -593,22 +596,89 @@ impl VulkanGpuEngine {
         let fast_per_row = fast_per_row || is_unified_layout || existing_fast_row;
         let fold_attn_gamma = xform_spec.has_gamma_folded_role("attn");
         let fold_ffn_gamma = xform_spec.has_gamma_folded_role("ffn");
-        if !xform_spec.hadamard_2pass_roles.is_empty() {
-            return Err(format!(
-                "Vulkan backend does not yet support gpu.hadamard_2pass_roles ('{}'); use CUDA or CPU",
-                xform_spec.hadamard_2pass_roles
-            ));
+        if xform_spec.has_hadamard_2pass_role("wdown") {
+            return Err("Vulkan backend does not yet support 2-pass Hadamard on 'wdown'; use CUDA".to_string());
         }
         let fwht_qkv = xform_spec.has_hadamard_role("qkv");
         let fwht_wo = xform_spec.has_hadamard_role("wo");
         let fwht_gate_up = xform_spec.has_hadamard_role("gate_up");
         let fwht_wdown = xform_spec.has_hadamard_role("wdown");
-        if (fwht_qkv || fwht_wo || fwht_gate_up || fwht_wdown) && ctx.device_info.subgroup_size != 32
+        let fwht_qkv_2pass = xform_spec.has_hadamard_2pass_role("qkv");
+        let fwht_wo_2pass = xform_spec.has_hadamard_2pass_role("wo");
+        let fwht_gate_up_2pass = xform_spec.has_hadamard_2pass_role("gate_up");
+        if (fwht_qkv
+            || fwht_wo
+            || fwht_gate_up
+            || fwht_wdown
+            || fwht_qkv_2pass
+            || fwht_wo_2pass
+            || fwht_gate_up_2pass)
+            && !ctx.guaranteed_subgroup_32
         {
             return Err(format!(
-                "Hadamard-128 (FWHT) on Vulkan requires subgroup_size == 32 (got {})",
-                ctx.device_info.subgroup_size
+                "Hadamard-128 (FWHT) on Vulkan requires guaranteed subgroup_size == 32 (got subgroup_size={}, subgroup_size_control_pinned={})",
+                ctx.device_info.subgroup_size,
+                ctx.pin_subgroup_32
             ));
+        }
+        if (fwht_qkv_2pass || fwht_wo_2pass || fwht_gate_up_2pass)
+            && ctx.pipelines.rmsnorm_quant_q8_1_h2p.is_null()
+        {
+            return Err(format!(
+                "2-pass Hadamard-128 on Vulkan requires subgroup_size == 32 and >= {} B compute shared memory (got subgroup_size={}, max_shared_mem={} B)",
+                super::pipelines::RMSNORM_H2P_SHARED_MEM_BYTES,
+                ctx.device_info.subgroup_size,
+                ctx.device_info.max_shared_mem_bytes,
+            ));
+        }
+        if fwht_qkv_2pass {
+            if !fwht_qkv {
+                return Err(
+                    "2-pass Hadamard on 'qkv' requires 1-pass 'qkv' to also be enabled"
+                        .to_string(),
+                );
+            }
+            if hp.use_layer_norm {
+                return Err("2-pass Hadamard on 'qkv' is unsupported with LayerNorm".to_string());
+            }
+            if !(256..=4096).contains(&d_model) || d_model % 128 != 0 {
+                return Err(format!(
+                    "2-pass Hadamard on QKV on Vulkan requires 256 <= d_model <= 4096 and d_model % 128 == 0 (got {})",
+                    d_model
+                ));
+            }
+        }
+        if fwht_wo_2pass {
+            if !fwht_wo {
+                return Err(
+                    "2-pass Hadamard on 'wo' requires 1-pass 'wo' to also be enabled".to_string(),
+                );
+            }
+            if head_dim % 128 != 0 || !(256..=4096).contains(&q_dim) || q_dim % 128 != 0 {
+                return Err(format!(
+                    "2-pass Hadamard on W_o on Vulkan requires head_dim % 128 == 0 and 256 <= q_dim <= 4096 and q_dim % 128 == 0 (got head_dim={}, q_dim={})",
+                    head_dim, q_dim
+                ));
+            }
+        }
+        if fwht_gate_up_2pass {
+            if !fwht_gate_up {
+                return Err(
+                    "2-pass Hadamard on 'gate_up' requires 1-pass 'gate_up' to also be enabled"
+                        .to_string(),
+                );
+            }
+            if hp.use_layer_norm {
+                return Err(
+                    "2-pass Hadamard on 'gate_up' is unsupported with LayerNorm".to_string(),
+                );
+            }
+            if !(256..=4096).contains(&d_model) || d_model % 128 != 0 {
+                return Err(format!(
+                    "2-pass Hadamard on GateUp on Vulkan requires 256 <= d_model <= 4096 and d_model % 128 == 0 (got {})",
+                    d_model
+                ));
+            }
         }
         if (fwht_qkv || fwht_gate_up) && d_model % 128 != 0 {
             return Err(format!(
@@ -994,11 +1064,89 @@ impl VulkanGpuEngine {
             p.matrices_all()
                 .any(|m| m.kind == GpuWeightKind::GpuTcI8Group128)
         });
-        if has_i8_g128_weights && ctx.device_info.subgroup_size != 32 {
+        if has_i8_g128_weights && !ctx.guaranteed_subgroup_32 {
             return Err(format!(
-                "i8_g128 weights on Vulkan require subgroup_size == 32 (got {})",
+                "i8_g128 weights on Vulkan require guaranteed subgroup_size == 32 (got {})",
                 ctx.device_info.subgroup_size
             ));
+        }
+        if fwht_qkv || fwht_wo || fwht_gate_up || fwht_qkv_2pass || fwht_wo_2pass || fwht_gate_up_2pass
+        {
+            let is_float_weight = |k: GpuWeightKind| {
+                matches!(k, GpuWeightKind::F32 | GpuWeightKind::F16 | GpuWeightKind::BF16)
+            };
+            let is_tetrad_coopmat_only =
+                |k: GpuWeightKind| matches!(k, GpuWeightKind::Rowq8 | GpuWeightKind::Blockq8);
+            let imma_hw_enabled = ctx.device_info.int8_imma_supported
+                && crate::geru_env::gpu_imma_enabled()
+                && ctx.guaranteed_subgroup_32
+                && !ctx.pipelines.gemm_i8_imma_m32.is_null()
+                && !ctx.pipelines.gemm_i8_imma_m64.is_null();
+            let mat_eligible_imma = |m: &LayerMatrixSpec| Self::mat_can_imma_with_flag(m, imma_hw_enabled);
+            for plan in &layer_plans {
+                if fwht_qkv || fwht_qkv_2pass {
+                    if is_float_weight(plan.q.kind)
+                        || is_float_weight(plan.k.kind)
+                        || is_float_weight(plan.v.kind)
+                    {
+                        return Err(format!(
+                            "Vulkan Hadamard on 'qkv' (layer {}) does not support F32/F16/BF16 weights; pack quantized weights instead",
+                            plan.layer_idx
+                        ));
+                    }
+                    let any_imma_panel = plan.q.kind.is_imma_panel()
+                        || plan.k.kind.is_imma_panel()
+                        || plan.v.kind.is_imma_panel();
+                    let any_coop_tetrad = is_tetrad_coopmat_only(plan.q.kind)
+                        || is_tetrad_coopmat_only(plan.k.kind)
+                        || is_tetrad_coopmat_only(plan.v.kind);
+                    let any_imma_exec = mat_eligible_imma(&plan.q)
+                        || mat_eligible_imma(&plan.k)
+                        || mat_eligible_imma(&plan.v);
+                    let any_non_imma_exec = !mat_eligible_imma(&plan.q)
+                        || !mat_eligible_imma(&plan.k)
+                        || !mat_eligible_imma(&plan.v);
+                    if (any_imma_panel && any_coop_tetrad) || (any_imma_exec && any_non_imma_exec) {
+                        return Err(format!(
+                            "Vulkan Hadamard on 'qkv' (layer {}) cannot mix IMMA and CoopMat/DP4A execution across Q/K/V",
+                            plan.layer_idx
+                        ));
+                    }
+                }
+                if (fwht_wo || fwht_wo_2pass) && is_float_weight(plan.o.kind) {
+                    return Err(format!(
+                        "Vulkan Hadamard on 'wo' (layer {}) does not support F32/F16/BF16 weights; pack quantized weights instead",
+                        plan.layer_idx
+                    ));
+                }
+                if fwht_gate_up || fwht_gate_up_2pass {
+                    if is_float_weight(plan.gate.kind)
+                        || is_float_weight(plan.up.kind)
+                        || plan.gate_up_twin.as_ref().is_some_and(|t| is_float_weight(t.kind))
+                    {
+                        return Err(format!(
+                            "Vulkan Hadamard on 'gate_up' (layer {}) does not support F32/F16/BF16 weights; pack quantized weights instead",
+                            plan.layer_idx
+                        ));
+                    }
+                    if plan.gate_up_twin.is_none() && plan.gate.kind != GpuWeightKind::None {
+                        let any_imma_exec =
+                            mat_eligible_imma(&plan.gate) || mat_eligible_imma(&plan.up);
+                        let any_non_imma_exec =
+                            !mat_eligible_imma(&plan.gate) || !mat_eligible_imma(&plan.up);
+                        if ((plan.gate.kind.is_imma_panel() || plan.up.kind.is_imma_panel())
+                            && (is_tetrad_coopmat_only(plan.gate.kind)
+                                || is_tetrad_coopmat_only(plan.up.kind)))
+                            || (any_imma_exec && any_non_imma_exec)
+                        {
+                            return Err(format!(
+                                "Vulkan Hadamard on 'gate_up' (layer {}) cannot mix IMMA and CoopMat/DP4A execution across Gate/Up",
+                                plan.layer_idx
+                            ));
+                        }
+                    }
+                }
+            }
         }
 
         // 2. Pack `meta_vram_buf` (output norm, RoPE tables, per-layer 1D norms + optional QKV biases).
@@ -2050,6 +2198,9 @@ impl VulkanGpuEngine {
             fwht_wo,
             fwht_gate_up,
             fwht_wdown,
+            fwht_qkv_2pass,
+            fwht_wo_2pass,
+            fwht_gate_up_2pass,
             fast_per_row,
             all_weights_i8_row,
             meta_buf,
@@ -2723,7 +2874,7 @@ impl VulkanGpuEngine {
     #[inline]
     pub(super) fn can_use_coopmat(&self, m: usize) -> bool {
         self.ctx.device_info.has_coopmat
-            && self.ctx.device_info.subgroup_size == 32
+            && self.ctx.guaranteed_subgroup_32
             && m >= 8
             && !self.ctx.pipelines.gemm_tetrad_coopmat_m32.is_null()
             && !self.ctx.pipelines.gemm_tetrad_coopmat_m64.is_null()
@@ -2733,7 +2884,7 @@ impl VulkanGpuEngine {
     pub(super) fn can_use_imma(&self, m: usize) -> bool {
         self.ctx.device_info.int8_imma_supported
             && crate::geru_env::gpu_imma_enabled()
-            && self.ctx.device_info.subgroup_size == 32
+            && self.ctx.guaranteed_subgroup_32
             && m >= 8
             && !self.ctx.pipelines.gemm_i8_imma_m32.is_null()
             && !self.ctx.pipelines.gemm_i8_imma_m64.is_null()

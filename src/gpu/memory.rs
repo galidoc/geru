@@ -625,13 +625,14 @@ impl ScratchVramLayout {
             0
         };
         let norm_f32_off = alloc_off(&mut off, mul_u64(transient_tokens, d_model, 4));
+        let norm_f16_dim = d_model.max(q_dim);
         let norm_f16_off = alloc_off(
             &mut off,
             if flags.cuda_i8_norm_only {
                 i8_act_bytes(transient_tokens, d_model)
             } else {
-                mul_u64(transient_tokens, d_model, 2)
-                    .max(i8_act_bytes(transient_tokens, d_model))
+                mul_u64(transient_tokens, norm_f16_dim, 2)
+                    .max(i8_act_bytes(transient_tokens, norm_f16_dim))
             },
         );
         let norm_q8_off = alloc_off(
@@ -1735,6 +1736,24 @@ mod scratch_layout_tests {
             },
         );
         assert_eq!(minimal_no_qu.q_u_bda, 0);
+    }
+
+    #[test]
+    fn vulkan_norm_f16_covers_wide_q_dim_without_aliasing() {
+        let base = 0x3_0000_0000u64;
+        for (d_model, n_heads, head_dim) in [(2560usize, 32usize, 128usize), (1024, 32, 128)] {
+            let q_dim = n_heads * head_dim;
+            let tokens = 64usize;
+            let layout = ScratchVramLayout::build(
+                base, tokens, tokens, d_model, d_model * 4, n_heads, head_dim, 8,
+            );
+            let req_f16_bytes = (tokens as u64) * (q_dim as u64) * 2;
+            assert!(
+                layout.norm_q8_bda >= layout.norm_f16_bda + req_f16_bytes,
+                "norm_f16_bda would overlap norm_q8_bda when q_dim={q_dim} > d_model={d_model} (gap={}, need={req_f16_bytes})",
+                layout.norm_q8_bda.saturating_sub(layout.norm_f16_bda)
+            );
+        }
     }
 
     #[test]

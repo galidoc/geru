@@ -37,6 +37,37 @@ pub(crate) fn has_required_vulkan_subgroup_ops(
         && (supported_ops & required_ops) == required_ops
 }
 
+/// Returns `true` when compute shaders support pinning `requiredSubgroupSize = 32`
+/// via Vulkan 1.3 `subgroupSizeControl` across workgroups up to 256 invocations.
+#[inline]
+pub(crate) fn supports_required_vulkan_subgroup_size_32(
+    subgroup_size_control: bool,
+    min_subgroup_size: u32,
+    max_subgroup_size: u32,
+    max_compute_workgroup_subgroups: u32,
+    required_stages: VkFlags,
+) -> bool {
+    subgroup_size_control
+        && (required_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0
+        && min_subgroup_size > 0
+        && min_subgroup_size <= 32
+        && max_subgroup_size >= 32
+        && max_compute_workgroup_subgroups >= 8
+}
+
+/// Returns `true` when compute pipelines are guaranteed to execute with `gl_SubgroupSize == 32`
+/// (either explicitly pinned via `subgroupSizeControl` or fixed-width `[32..=32]` hardware).
+#[inline]
+pub(crate) fn has_guaranteed_vulkan_subgroup_32(
+    subgroup_size: u32,
+    pin_subgroup_32: bool,
+    min_subgroup_size: u32,
+    max_subgroup_size: u32,
+) -> bool {
+    pin_subgroup_32
+        || (subgroup_size == 32 && min_subgroup_size == 32 && max_subgroup_size == 32)
+}
+
 pub struct VulkanContext {
     pub(super) _lib: VulkanLib,
     pub instance: VkInstance,
@@ -54,6 +85,9 @@ pub struct VulkanContext {
     pub timestamp_period_ns: f32,
     pub timestamp_valid_bits: u32,
     pub pipelines: ComputePipelines,
+    pub(crate) pin_subgroup_32: bool,
+    pub(crate) require_full_subgroups: bool,
+    pub(crate) guaranteed_subgroup_32: bool,
     pub nvml: Option<NvmlMonitor>,
     pub driver_ctx_vram_bytes: u64,
     pub(super) isa_stats_cache: OnceLock<Result<Vec<PipelineIsaStats>, String>>,
@@ -147,6 +181,9 @@ pub(super) struct VulkanCandidate {
     pub(super) supports_subgroup_ext_types: bool,
     pub(super) supports_full_subgroups: bool,
     pub(super) supports_synchronization2: bool,
+    pub(super) supports_required_subgroup_32: bool,
+    pub(super) min_subgroup_size: u32,
+    pub(super) max_subgroup_size: u32,
 }
 
 impl VulkanContext {
@@ -255,6 +292,9 @@ impl VulkanContext {
                     &self.fns,
                     self.device_info.has_coopmat,
                     self.device_info.int8_imma_supported,
+                    !self.pipelines.rmsnorm_quant_q8_1_h2p.is_null(),
+                    self.pin_subgroup_32,
+                    self.require_full_subgroups,
                 )
             }
         });
@@ -268,9 +308,9 @@ impl VulkanContext {
     /// Normal inference passes never call this and pay zero shader/dispatch overhead.
     pub fn clock_pipelines(&self) -> Result<&ClockComputePipelines, String> {
         let res = self.clock_pipelines.get_or_init(|| {
-            if !self.device_info.has_coopmat || self.device_info.subgroup_size != 32 {
+            if !self.device_info.has_coopmat || !self.guaranteed_subgroup_32 {
                 return Err(
-                    "CoopMat not active on GPU (requires subgroupSize=32); VK_KHR_shader_clock targets CoopMat kernels".to_string(),
+                    "CoopMat not active on GPU (requires guaranteed subgroupSize=32); VK_KHR_shader_clock targets CoopMat kernels".to_string(),
                 );
             }
             if !self.device_info.has_shader_clock {
@@ -290,6 +330,8 @@ impl VulkanContext {
                     &self.fns,
                     &self.pipelines,
                     self.device_info.has_coopmat && self.device_info.int8_imma_supported,
+                    self.pin_subgroup_32,
+                    self.require_full_subgroups,
                 )
             }
         });
@@ -428,6 +470,15 @@ impl VulkanContext {
                 ));
                 continue;
             }
+
+            let mut ssc_props = VkPhysicalDeviceSubgroupSizeControlProperties::default();
+            let mut ssc_props2 = VkPhysicalDeviceProperties2 {
+                sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                pNext: (&mut ssc_props as *mut VkPhysicalDeviceSubgroupSizeControlProperties)
+                    as *mut _,
+                properties: VkPhysicalDevicePropertiesRaw::default(),
+            };
+            (inst_fns.get_physical_device_properties2)(pdev, &mut ssc_props2);
 
             // Query VkPhysicalDeviceIDProperties separately per Vulkan spec (V11Properties and
             // IDProperties cannot share one pNext chain).
@@ -705,9 +756,21 @@ impl VulkanContext {
                 (0, 0, 0, 0, 0, 0)
             };
 
+            let supports_required_subgroup_32 = supports_required_vulkan_subgroup_size_32(
+                v13_feat.subgroupSizeControl != 0,
+                ssc_props.minSubgroupSize,
+                ssc_props.maxSubgroupSize,
+                ssc_props.maxComputeWorkgroupSubgroups,
+                ssc_props.requiredSubgroupSizeStages,
+            );
             let coopmat_usable = supports_coopmat_feature
                 && has_coopmat_f16_16x16x16
-                && v11_props.subgroupSize == 32;
+                && has_guaranteed_vulkan_subgroup_32(
+                    v11_props.subgroupSize,
+                    v11_props.subgroupSize == 32 && supports_required_subgroup_32,
+                    ssc_props.minSubgroupSize,
+                    ssc_props.maxSubgroupSize,
+                );
             let info = GpuDeviceInfo {
                 name: props2.properties.device_name_string(),
                 vendor_id: props2.properties.vendorID,
@@ -757,6 +820,9 @@ impl VulkanContext {
                 supports_subgroup_ext_types: v12_feat.shaderSubgroupExtendedTypes != 0,
                 supports_full_subgroups: v13_feat.computeFullSubgroups != 0,
                 supports_synchronization2: v13_feat.synchronization2 != 0,
+                supports_required_subgroup_32,
+                min_subgroup_size: ssc_props.minSubgroupSize,
+                max_subgroup_size: ssc_props.maxSubgroupSize,
             });
         }
 
@@ -908,6 +974,16 @@ impl VulkanContext {
                 en_clock.shaderSubgroupClock = VK_TRUE;
             }
 
+            let pin_subgroup_32 =
+                cand.info.subgroup_size == 32 && cand.supports_required_subgroup_32;
+            let require_full_subgroups = pin_subgroup_32 && cand.supports_full_subgroups;
+            let guaranteed_subgroup_32 = has_guaranteed_vulkan_subgroup_32(
+                cand.info.subgroup_size,
+                pin_subgroup_32,
+                cand.min_subgroup_size,
+                cand.max_subgroup_size,
+            );
+
             let mut en_v13 = VkPhysicalDeviceVulkan13Features {
                 shaderIntegerDotProduct: VK_TRUE,
                 ..Default::default()
@@ -915,7 +991,10 @@ impl VulkanContext {
             if cand.supports_synchronization2 {
                 en_v13.synchronization2 = VK_TRUE;
             }
-            if cand.supports_full_subgroups {
+            if pin_subgroup_32 {
+                en_v13.subgroupSizeControl = VK_TRUE;
+            }
+            if require_full_subgroups {
                 en_v13.computeFullSubgroups = VK_TRUE;
             }
             let mut en_v13_next: *mut std::ffi::c_void = ptr::null_mut();
@@ -1042,11 +1121,16 @@ impl VulkanContext {
                 Arc::new(Mutex::new(transfer_queue_raw))
             };
 
+            let enable_h2p = guaranteed_subgroup_32
+                && cand.info.max_shared_mem_bytes >= super::pipelines::RMSNORM_H2P_SHARED_MEM_BYTES;
             let pipelines = match ComputePipelines::new(
                 device,
                 &fns,
                 enable_coopmat,
                 enable_imma,
+                enable_h2p,
+                pin_subgroup_32,
+                require_full_subgroups,
             ) {
                 Ok(p) => p,
                 Err(e) => {
@@ -1086,6 +1170,9 @@ impl VulkanContext {
                 timestamp_period_ns: cand.timestamp_period_ns,
                 timestamp_valid_bits: cand.timestamp_valid_bits,
                 pipelines,
+                pin_subgroup_32,
+                require_full_subgroups,
+                guaranteed_subgroup_32,
                 nvml,
                 driver_ctx_vram_bytes,
                 isa_stats_cache: OnceLock::new(),
@@ -1141,7 +1228,10 @@ mod tests {
         VK_SHADER_STAGE_COMPUTE_BIT, VK_SUBGROUP_FEATURE_ARITHMETIC_BIT,
         VK_SUBGROUP_FEATURE_BASIC_BIT, VK_SUBGROUP_FEATURE_SHUFFLE_BIT,
     };
-    use super::{has_required_vulkan_subgroup_ops, is_supported_vulkan_subgroup_size};
+    use super::{
+        has_guaranteed_vulkan_subgroup_32, has_required_vulkan_subgroup_ops,
+        is_supported_vulkan_subgroup_size, supports_required_vulkan_subgroup_size_32,
+    };
 
     #[test]
     fn test_supported_vulkan_subgroup_sizes() {
@@ -1179,6 +1269,49 @@ mod tests {
                 all_ops & !missing
             ));
         }
+    }
+
+    #[test]
+    fn test_subgroup_32_control_gates() {
+        assert!(supports_required_vulkan_subgroup_size_32(
+            true,
+            16,
+            64,
+            8,
+            VK_SHADER_STAGE_COMPUTE_BIT
+        ));
+        assert!(!supports_required_vulkan_subgroup_size_32(
+            false,
+            32,
+            32,
+            8,
+            VK_SHADER_STAGE_COMPUTE_BIT
+        ));
+        assert!(!supports_required_vulkan_subgroup_size_32(
+            true,
+            16,
+            64,
+            7,
+            VK_SHADER_STAGE_COMPUTE_BIT
+        ));
+        assert!(!supports_required_vulkan_subgroup_size_32(
+            true,
+            16,
+            64,
+            8,
+            0
+        ));
+        assert!(!supports_required_vulkan_subgroup_size_32(
+            true,
+            64,
+            64,
+            8,
+            VK_SHADER_STAGE_COMPUTE_BIT
+        ));
+        assert!(has_guaranteed_vulkan_subgroup_32(32, true, 16, 64));
+        assert!(has_guaranteed_vulkan_subgroup_32(32, false, 32, 32));
+        assert!(!has_guaranteed_vulkan_subgroup_32(32, false, 16, 32));
+        assert!(!has_guaranteed_vulkan_subgroup_32(64, false, 32, 64));
     }
 }
 

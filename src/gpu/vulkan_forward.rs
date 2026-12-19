@@ -57,6 +57,46 @@ impl VulkanGpuEngine {
         imma_act_flags_for_k(k_dim, per_row)
     }
 
+    /// Binds `rmsnorm_quant_q8_1` (or `_h2p` when bit `65536` is set), pushes `pc`, dispatches `wgs`,
+    /// and optionally records dispatch telemetry.
+    ///
+    /// # Safety
+    ///
+    /// `cmd` must be recording on `self.ctx.device` and all BDAs inside `pc` must remain valid through submission.
+    #[inline]
+    pub(super) unsafe fn cmd_dispatch_rmsnorm_quant(
+        &self,
+        cmd: VkCommandBuffer,
+        pc: &RmsNormQuantPc,
+        wgs: u32,
+        dispatch_tel: &mut Option<&mut GpuDispatchTelemetry>,
+    ) {
+        let fns = &self.ctx.fns;
+        let pipes = &self.ctx.pipelines;
+        let (norm_pipe, norm_name) = if (pc.flags & 65536u32) != 0 {
+            (pipes.rmsnorm_quant_q8_1_h2p, "rmsnorm_quant_q8_1_h2p")
+        } else {
+            (pipes.rmsnorm_quant_q8_1, "rmsnorm_quant_q8_1")
+        };
+        // SAFETY: `cmd` is recording, `norm_pipe` belongs to `self.ctx.device`, and `pc` matches push-constant size.
+        unsafe {
+            (fns.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, norm_pipe);
+            (fns.cmd_push_constants)(
+                cmd,
+                pipes.layout,
+                VK_SHADER_STAGE_COMPUTE_BIT,
+                0,
+                std::mem::size_of::<RmsNormQuantPc>() as u32,
+                (pc as *const RmsNormQuantPc) as *const _,
+            );
+            (fns.cmd_dispatch)(cmd, wgs, 1, 1);
+        }
+        if let Some(ref mut dt) = *dispatch_tel {
+            let count = u64::from(wgs);
+            dt.record_dispatch(norm_name, DispatchCategory::Utility, count, count);
+        }
+    }
+
     /// Quantizes row vectors at `src_bda` into SmoothQuant i8 (`dst_i8_bda`) using `rmsnorm_quant_q8_1`.
     ///
     /// # Safety
@@ -74,8 +114,6 @@ impl VulkanGpuEngine {
         x_is_f16: bool,
         dispatch_tel: &mut Option<&mut GpuDispatchTelemetry>,
     ) {
-        let fns = &self.ctx.fns;
-        let pipes = &self.ctx.pipelines;
         let mut flags = 16u32 | 256u32 | norm_i8_bit;
         if x_is_f16 {
             flags |= 1024u32;
@@ -92,25 +130,9 @@ impl VulkanGpuEngine {
             eps: self.eps,
             flags,
         };
-        // SAFETY: `cmd` is recording, `pipes.rmsnorm_quant_q8_1` belongs to `self.ctx.device`, and `&pc` matches push-constant size.
+        // SAFETY: Caller guarantees valid recording `cmd` and active BDAs inside `pc`.
         unsafe {
-            (fns.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes.rmsnorm_quant_q8_1);
-            (fns.cmd_push_constants)(
-                cmd,
-                pipes.layout,
-                VK_SHADER_STAGE_COMPUTE_BIT,
-                0,
-                std::mem::size_of::<RmsNormQuantPc>() as u32,
-                (&pc as *const RmsNormQuantPc) as *const _,
-            );
-            (fns.cmd_dispatch)(cmd, m_u32, 1, 1);
-        }
-        if let Some(ref mut dt) = *dispatch_tel {
-            let wgs = u64::from(m_u32);
-            dt.record_dispatch("rmsnorm_quant_q8_1", DispatchCategory::Utility, wgs, wgs);
-        }
-        // SAFETY: Synchronize quantized i8 output before downstream matmul reads it.
-        unsafe {
+            self.cmd_dispatch_rmsnorm_quant(cmd, &pc, m_u32, dispatch_tel);
             self.cmd_barrier_compute_only(cmd);
         }
     }
@@ -503,23 +525,6 @@ impl VulkanGpuEngine {
         stamp(0); // 0..1: prefetch / layer entry
         stamp(1); // 1..2: attn_norm
         {
-            let push_and_dispatch_norm = |pc: &RmsNormQuantPc, wgs: u32, dt_opt: &mut Option<&mut GpuDispatchTelemetry>| {
-                (fns.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes.rmsnorm_quant_q8_1);
-                (fns.cmd_push_constants)(
-                    cmd,
-                    pipes.layout,
-                    VK_SHADER_STAGE_COMPUTE_BIT,
-                    0,
-                    std::mem::size_of::<RmsNormQuantPc>() as u32,
-                    (pc as *const RmsNormQuantPc) as *const _,
-                );
-                (fns.cmd_dispatch)(cmd, wgs, 1, 1);
-                if let Some(ref mut dt) = *dt_opt {
-                    let c = u64::from(wgs);
-                    dt.record_dispatch("rmsnorm_quant_q8_1", DispatchCategory::Utility, c, c);
-                }
-            };
-
             let q_needs_separate = n1_p_target.is_some()
                 && ((q_uses_q8 && !kv_uses_q8)
                     || (q_uses_f32 && !kv_uses_f32)
@@ -532,6 +537,7 @@ impl VulkanGpuEngine {
             };
 
             let qkv_norm_xform = (if self.fwht_qkv { 4096u32 } else { 0u32 })
+                | (if self.fwht_qkv_2pass { 65536u32 } else { 0u32 })
                 | (if self.fold_attn_gamma { 8192u32 } else { 0u32 });
             if let (Some(pt), true) = (n1_p_target, q_needs_separate) {
                 let mut kv_flags = bf16_in_flags | qkv_norm_xform;
@@ -561,7 +567,7 @@ impl VulkanGpuEngine {
                     eps: self.eps,
                     flags: kv_flags,
                 };
-                push_and_dispatch_norm(&kv_pc, m_u32, &mut dispatch_tel);
+                self.cmd_dispatch_rmsnorm_quant(cmd, &kv_pc, m_u32, &mut dispatch_tel);
 
                 let mut q_flags = (if input_bf16_bda != 0 { 64u32 } else { 0u32 }) | qkv_norm_xform;
                 if q_uses_imma && !kv_uses_imma {
@@ -602,7 +608,7 @@ impl VulkanGpuEngine {
                     eps: self.eps,
                     flags: q_flags,
                 };
-                push_and_dispatch_norm(&q_pc, 1, &mut dispatch_tel);
+                self.cmd_dispatch_rmsnorm_quant(cmd, &q_pc, 1, &mut dispatch_tel);
             } else {
                 let mut flags = bf16_in_flags | qkv_norm_xform;
                 if kv_uses_imma || q_uses_imma {
@@ -631,7 +637,7 @@ impl VulkanGpuEngine {
                     eps: self.eps,
                     flags,
                 };
-                push_and_dispatch_norm(&pc, m_u32, &mut dispatch_tel);
+                self.cmd_dispatch_rmsnorm_quant(cmd, &pc, m_u32, &mut dispatch_tel);
             }
             self.cmd_barrier_compute_only(cmd);
         }
@@ -1428,13 +1434,15 @@ impl VulkanGpuEngine {
             && self.head_dim <= 256
             && attn_weights_bda == 0
             && kv_blocked_bda == 0;
-        let fa_fuses_o_i8 = o_uses_imma && use_fa_coopmat && self.head_dim % 128 == 0;
+        let fa_fuses_o_i8 =
+            o_uses_imma && use_fa_coopmat && self.head_dim % 128 == 0 && !imma_per_row && !self.fwht_wo_2pass;
         let fuse_o_q8 = !o_uses_imma
             && !o_uses_coopmat
             && !use_fa_coopmat
+            && !self.fwht_wo_2pass
             && plan.o.kind.needs_q8_1_act()
             && self.head_dim % 32 == 0
-            && self.ctx.device_info.subgroup_size == 32;
+            && self.ctx.guaranteed_subgroup_32;
 
         stamp(6); // 6..7: gqa_attention
         {
@@ -1444,8 +1452,10 @@ impl VulkanGpuEngine {
             }
             if fa_fuses_o_i8 {
                 fa_flags |= 64u32; // write symmetric i8_g128 directly into attn_out_bda
-            } else if o_uses_coopmat || o_uses_imma {
+            } else if o_uses_coopmat && !self.fwht_wo_2pass {
                 fa_flags |= 16u32; // write_f16 directly into attn_out_bda
+            } else if o_uses_imma || o_uses_coopmat {
+                fa_flags |= 1u32; // write exact f32 into attn_out_bda before attn_out_quant
             } else if !fuse_o_q8 {
                 fa_flags |= 1u32; // write_f32
             } else {
@@ -1572,19 +1582,36 @@ impl VulkanGpuEngine {
             let (o_x_i8_bda, o_i8_act_flags) = if fa_fuses_o_i8 {
                 (sc.attn_out_bda, 64u32)
             } else if o_uses_imma {
+                let wo_p2_bit = if self.fwht_wo_2pass { 65536u32 } else { 0u32 };
                 self.cmd_quant_to_i8(
                     cmd,
                     sc.attn_out_bda,
                     sc.norm_q8_bda,
                     m_active_u32,
                     self.q_dim as u32,
-                    qdim_norm_i8_bit,
-                    true,
+                    qdim_norm_i8_bit | wo_p2_bit,
+                    false,
                     &mut dispatch_tel,
                 );
                 (sc.norm_q8_bda, qdim_imma_gemm_flags)
             } else {
-                if plan.o.kind.needs_q8_1_act() && !fuse_o_q8 && !o_uses_coopmat {
+                if o_uses_coopmat && self.fwht_wo_2pass {
+                    let q_pc = RmsNormQuantPc {
+                        x_ptr: sc.attn_out_bda,
+                        res_ptr: 0,
+                        gamma_ptr: 0,
+                        out_f32_ptr: 0,
+                        out_q8_ptr: 0,
+                        out_f16_ptr: sc.norm_f16_bda,
+                        m: m_active_u32,
+                        k: self.q_dim as u32,
+                        eps: self.eps,
+                        flags: 16u32 | 32u32 | 65536u32,
+                    };
+                    self.cmd_dispatch_rmsnorm_quant(cmd, &q_pc, m_active_u32, &mut dispatch_tel);
+                    self.cmd_barrier_compute_only(cmd);
+                } else if plan.o.kind.needs_q8_1_act() && !fuse_o_q8 && !o_uses_coopmat {
+                    let wo_p2_bit = if self.fwht_wo_2pass { 65536u32 } else { 0u32 };
                     let q_pc = RmsNormQuantPc {
                         x_ptr: sc.attn_out_bda,
                         res_ptr: 0,
@@ -1595,22 +1622,9 @@ impl VulkanGpuEngine {
                         m: m_active_u32,
                         k: self.q_dim as u32,
                         eps: self.eps,
-                        flags: 2u32 | 16u32, // quant_only -> BlockQ8_1
+                        flags: 2u32 | 16u32 | wo_p2_bit, // quant_only -> BlockQ8_1 [+ 2pass]
                     };
-                    (fns.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes.rmsnorm_quant_q8_1);
-                    (fns.cmd_push_constants)(
-                        cmd,
-                        pipes.layout,
-                        VK_SHADER_STAGE_COMPUTE_BIT,
-                        0,
-                        std::mem::size_of::<RmsNormQuantPc>() as u32,
-                        (&q_pc as *const RmsNormQuantPc) as *const _,
-                    );
-                    (fns.cmd_dispatch)(cmd, m_active_u32, 1, 1);
-                    if let Some(ref mut dt) = dispatch_tel {
-                        let wgs = u64::from(m_active_u32);
-                        dt.record_dispatch("rmsnorm_quant_q8_1", DispatchCategory::Utility, wgs, wgs);
-                    }
+                    self.cmd_dispatch_rmsnorm_quant(cmd, &q_pc, m_active_u32, &mut dispatch_tel);
                     self.cmd_barrier_compute_only(cmd);
                 }
                 (0u64, 0u32)
@@ -1618,13 +1632,22 @@ impl VulkanGpuEngine {
             stamp(8); // 8..9: attn_out_gemm
             let has_attn_post = nb.attn_post_norm != 0;
             let o_out = if has_attn_post { sc.norm_f32_bda } else { x_active_bda };
+            let o_x_f16_bda = if o_uses_coopmat {
+                if self.fwht_wo_2pass {
+                    sc.norm_f16_bda
+                } else {
+                    sc.attn_out_bda
+                }
+            } else {
+                0
+            };
             self.cmd_dispatch_matmul(
                 cmd,
                 layer_vram_bda,
                 &plan.o,
                 m_active,
                 sc.attn_out_bda,
-                if o_uses_coopmat { sc.attn_out_bda } else { 0 },
+                o_x_f16_bda,
                 sc.norm_q8_bda,
                 o_x_i8_bda,
                 o_i8_act_flags,
@@ -1651,20 +1674,7 @@ impl VulkanGpuEngine {
                     eps: self.eps,
                     flags: 4u32,
                 };
-                (fns.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes.rmsnorm_quant_q8_1);
-                (fns.cmd_push_constants)(
-                    cmd,
-                    pipes.layout,
-                    VK_SHADER_STAGE_COMPUTE_BIT,
-                    0,
-                    std::mem::size_of::<RmsNormQuantPc>() as u32,
-                    (&p_pc as *const RmsNormQuantPc) as *const _,
-                );
-                (fns.cmd_dispatch)(cmd, m_active_u32, 1, 1);
-                if let Some(ref mut dt) = dispatch_tel {
-                    let wgs = u64::from(m_active_u32);
-                    dt.record_dispatch("rmsnorm_quant_q8_1", DispatchCategory::Utility, wgs, wgs);
-                }
+                self.cmd_dispatch_rmsnorm_quant(cmd, &p_pc, m_active_u32, &mut dispatch_tel);
                 self.cmd_barrier_compute_only(cmd);
             }
         }
@@ -1694,6 +1704,7 @@ impl VulkanGpuEngine {
         {
             let has_attn_post = nb.attn_post_norm != 0;
             let mut flags = (if self.fwht_gate_up { 4096u32 } else { 0u32 })
+                | (if self.fwht_gate_up_2pass { 65536u32 } else { 0u32 })
                 | (if self.fold_ffn_gamma { 8192u32 } else { 0u32 });
             if has_attn_post {
                 flags |= 1u32;
@@ -1724,20 +1735,7 @@ impl VulkanGpuEngine {
                 eps: self.eps,
                 flags,
             };
-            (fns.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes.rmsnorm_quant_q8_1);
-            (fns.cmd_push_constants)(
-                cmd,
-                pipes.layout,
-                VK_SHADER_STAGE_COMPUTE_BIT,
-                0,
-                std::mem::size_of::<RmsNormQuantPc>() as u32,
-                (&pc as *const RmsNormQuantPc) as *const _,
-            );
-            (fns.cmd_dispatch)(cmd, m_active_u32, 1, 1);
-            if let Some(ref mut dt) = dispatch_tel {
-                let wgs = u64::from(m_active_u32);
-                dt.record_dispatch("rmsnorm_quant_q8_1", DispatchCategory::Utility, wgs, wgs);
-            }
+            self.cmd_dispatch_rmsnorm_quant(cmd, &pc, m_active_u32, &mut dispatch_tel);
             self.cmd_barrier_compute_only(cmd);
         }
 
@@ -1799,7 +1797,7 @@ impl VulkanGpuEngine {
             let can_fuse_gate_up_swiglu = gu_valid_panel
                 && gu_k_ok
                 && (self.d_ffn % 32 == 0 || (gu_split_g128 && self.d_ffn % 16 == 0))
-                && self.ctx.device_info.subgroup_size == 32;
+                && self.ctx.guaranteed_subgroup_32;
             let (dffn_norm_i8_bit, dffn_imma_gemm_flags, _, _) =
                 Self::imma_act_flags_for_k(self.d_ffn, imma_per_row);
             let gu_out_g32 = self.d_ffn % 128 != 0;
@@ -1842,20 +1840,7 @@ impl VulkanGpuEngine {
                         eps: self.eps,
                         flags: q_flags,
                     };
-                    (fns.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes.rmsnorm_quant_q8_1);
-                    (fns.cmd_push_constants)(
-                        cmd,
-                        pipes.layout,
-                        VK_SHADER_STAGE_COMPUTE_BIT,
-                        0,
-                        std::mem::size_of::<RmsNormQuantPc>() as u32,
-                        (&q_pc as *const RmsNormQuantPc) as *const _,
-                    );
-                    (fns.cmd_dispatch)(cmd, m_active_u32, 1, 1);
-                    if let Some(ref mut dt) = *dt_opt {
-                        let wgs = u64::from(m_active_u32);
-                        dt.record_dispatch("rmsnorm_quant_q8_1", DispatchCategory::Utility, wgs, wgs);
-                    }
+                    self.cmd_dispatch_rmsnorm_quant(cmd, &q_pc, m_active_u32, dt_opt);
                     self.cmd_barrier_compute_only(cmd);
                 }
             };
@@ -1961,20 +1946,7 @@ impl VulkanGpuEngine {
                         eps: self.eps,
                         flags: 2u32 | 16u32,
                     };
-                    (fns.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes.rmsnorm_quant_q8_1);
-                    (fns.cmd_push_constants)(
-                        cmd,
-                        pipes.layout,
-                        VK_SHADER_STAGE_COMPUTE_BIT,
-                        0,
-                        std::mem::size_of::<RmsNormQuantPc>() as u32,
-                        (&q_pc as *const RmsNormQuantPc) as *const _,
-                    );
-                    (fns.cmd_dispatch)(cmd, m_active_u32, 1, 1);
-                    if let Some(ref mut dt) = dispatch_tel {
-                        let wgs = u64::from(m_active_u32);
-                        dt.record_dispatch("rmsnorm_quant_q8_1", DispatchCategory::Utility, wgs, wgs);
-                    }
+                    self.cmd_dispatch_rmsnorm_quant(cmd, &q_pc, m_active_u32, &mut dispatch_tel);
                     self.cmd_barrier_compute_only(cmd);
                 }
             } else if can_fuse_gate_up_coopmat {
@@ -2086,20 +2058,7 @@ impl VulkanGpuEngine {
                         eps: self.eps,
                         flags: 2u32 | 16u32,
                     };
-                    (fns.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes.rmsnorm_quant_q8_1);
-                    (fns.cmd_push_constants)(
-                        cmd,
-                        pipes.layout,
-                        VK_SHADER_STAGE_COMPUTE_BIT,
-                        0,
-                        std::mem::size_of::<RmsNormQuantPc>() as u32,
-                        (&q_pc as *const RmsNormQuantPc) as *const _,
-                    );
-                    (fns.cmd_dispatch)(cmd, m_active_u32, 1, 1);
-                    if let Some(ref mut dt) = dispatch_tel {
-                        let wgs = u64::from(m_active_u32);
-                        dt.record_dispatch("rmsnorm_quant_q8_1", DispatchCategory::Utility, wgs, wgs);
-                    }
+                    self.cmd_dispatch_rmsnorm_quant(cmd, &q_pc, m_active_u32, &mut dispatch_tel);
                     self.cmd_barrier_compute_only(cmd);
                 }
             } else if can_fuse_gate_up_swiglu {
@@ -2261,7 +2220,7 @@ impl VulkanGpuEngine {
                     std::mem::size_of::<GateUpSwigluPc>() as u32,
                     (&act_pc as *const GateUpSwigluPc) as *const _,
                 );
-                let grid_y = if (act_flags & 1u32) != 0 && self.ctx.device_info.subgroup_size == 32 {
+                let grid_y = if (act_flags & 1u32) != 0 && self.ctx.guaranteed_subgroup_32 {
                     ((self.d_ffn / 32) as u32).div_ceil(8).max(1)
                 } else {
                     (self.d_ffn as u32).div_ceil(256).max(1)
@@ -2347,20 +2306,7 @@ impl VulkanGpuEngine {
                     eps: self.eps,
                     flags: 4u32,
                 };
-                (fns.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes.rmsnorm_quant_q8_1);
-                (fns.cmd_push_constants)(
-                    cmd,
-                    pipes.layout,
-                    VK_SHADER_STAGE_COMPUTE_BIT,
-                    0,
-                    std::mem::size_of::<RmsNormQuantPc>() as u32,
-                    (&p_pc as *const RmsNormQuantPc) as *const _,
-                );
-                (fns.cmd_dispatch)(cmd, m_active_u32, 1, 1);
-                if let Some(ref mut dt) = dispatch_tel {
-                    let wgs = u64::from(m_active_u32);
-                    dt.record_dispatch("rmsnorm_quant_q8_1", DispatchCategory::Utility, wgs, wgs);
-                }
+                self.cmd_dispatch_rmsnorm_quant(cmd, &p_pc, m_active_u32, &mut dispatch_tel);
                 self.cmd_barrier_compute_only(cmd);
 
                 stamp(16); // 16..17: ffn_residual_add
@@ -2376,20 +2322,7 @@ impl VulkanGpuEngine {
                     eps: self.eps,
                     flags: 8u32, // only_residual_add
                 };
-                (fns.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes.rmsnorm_quant_q8_1);
-                (fns.cmd_push_constants)(
-                    cmd,
-                    pipes.layout,
-                    VK_SHADER_STAGE_COMPUTE_BIT,
-                    0,
-                    std::mem::size_of::<RmsNormQuantPc>() as u32,
-                    (&add_pc as *const RmsNormQuantPc) as *const _,
-                );
-                (fns.cmd_dispatch)(cmd, m_active_u32, 1, 1);
-                if let Some(ref mut dt) = dispatch_tel {
-                    let wgs = u64::from(m_active_u32);
-                    dt.record_dispatch("rmsnorm_quant_q8_1", DispatchCategory::Utility, wgs, wgs);
-                }
+                self.cmd_dispatch_rmsnorm_quant(cmd, &add_pc, m_active_u32, &mut dispatch_tel);
                 self.cmd_barrier_compute_only(cmd);
             } else {
                 stamp(16); // 16..17: ffn_residual_add (0 when fused into ffn_down_gemm)
