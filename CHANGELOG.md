@@ -4,6 +4,12 @@ Notable changes to GERu are recorded here. This project follows [Semantic Versio
 
 ## [Unreleased]
 
+## [0.1.10] - 2026-12-20
+
+### Changed
+
+- Aligned CUDA FFN staging buffer sizing, preserved F32 intermediates for two-pass output projections, and tightened CPU fallback validation for two-pass Hadamard containers.
+
 ## [0.1.9] - 2026-12-19
 
 ### Changed
@@ -89,7 +95,8 @@ Initial public pre-release.
 - `geru-pack` offline tool for converting local HuggingFace model directories into `.geru` files, along with `inspect`, `verify`, and `compare` commands.
 - Validated support on Windows and Linux (x86-64) with AMD AVX-512 CPUs and NVIDIA CUDA (RTX 4090, using a standard NVIDIA driver with no CUDA Toolkit needed to build) across `microsoft/harrier-oss-v1-0.6b`, `Qwen/Qwen3-Embedding-4B`, and `Qwen/Qwen3-Embedding-8B`.
 
-[Unreleased]: https://github.com/galidoc/geru/compare/v0.1.9...HEAD
+[Unreleased]: https://github.com/galidoc/geru/compare/v0.1.10...HEAD
+[0.1.10]: https://github.com/galidoc/geru/releases/tag/v0.1.10
 [0.1.9]: https://github.com/galidoc/geru/releases/tag/v0.1.9
 [0.1.8]: https://github.com/galidoc/geru/releases/tag/v0.1.8
 [0.1.7]: https://github.com/galidoc/geru/releases/tag/v0.1.7
