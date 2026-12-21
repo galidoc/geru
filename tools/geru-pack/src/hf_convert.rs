@@ -129,6 +129,7 @@ fn plan_gpu_transform_spec(
     use_hadamard: bool,
     fast_per_row: bool,
     enable_smooth_wdown: bool,
+    use_hadamard_2pass: bool,
 ) -> GpuTransformSpec {
     if !use_hadamard {
         return GpuTransformSpec::default();
@@ -211,16 +212,44 @@ fn plan_gpu_transform_spec(
         && !has_up_bias
         && (256..=16384).contains(&d_ffn);
 
+    let has_layer_norm_bias = mapped_tensors.iter().any(|m| {
+        m.canon_name.ends_with(".attn_norm.bias") || m.canon_name.ends_with(".ffn_norm.bias")
+    });
+    let q_dim = (text_spec.head_count as usize).saturating_mul(head_dim);
+    let qkv_2pass_ok = qkv_ok
+        && use_hadamard_2pass
+        && fast_per_row
+        && !has_layer_norm_bias
+        && (256..=4096).contains(&d_model);
+    let wo_2pass_ok = wo_ok
+        && use_hadamard_2pass
+        && fast_per_row
+        && (256..=4096).contains(&q_dim);
+    let gate_up_2pass_ok = gate_up_ok
+        && use_hadamard_2pass
+        && fast_per_row
+        && !has_layer_norm_bias
+        && (256..=4096).contains(&d_model);
+
     let mut roles = Vec::new();
     let mut h2p_roles = Vec::new();
     if qkv_ok {
         roles.push("qkv");
+        if qkv_2pass_ok {
+            h2p_roles.push("qkv");
+        }
     }
     if wo_ok {
         roles.push("wo");
+        if wo_2pass_ok {
+            h2p_roles.push("wo");
+        }
     }
     if gate_up_ok {
         roles.push("gate_up");
+        if gate_up_2pass_ok {
+            h2p_roles.push("gate_up");
+        }
     }
     if wdown_ok {
         roles.push("wdown");
@@ -583,12 +612,43 @@ pub fn convert_hf_to_standalone_geru_with_options_overwrite(
     enable_smooth_wdown: bool,
     overwrite: bool,
 ) -> Result<StandalonePackReport, String> {
+    convert_hf_to_standalone_geru_with_options_overwrite_ex(
+        hf_path,
+        output_path,
+        num_threads,
+        profile,
+        use_hadamard,
+        fast_per_row,
+        enable_smooth_wdown,
+        false,
+        overwrite,
+    )
+}
+
+/// Extended HuggingFace `.safetensors` -> standalone `.geru` converter supporting opt-in 2-pass `H_128` (`use_hadamard_2pass`).
+#[allow(clippy::too_many_arguments)]
+pub fn convert_hf_to_standalone_geru_with_options_overwrite_ex(
+    hf_path: &Path,
+    output_path: &Path,
+    num_threads: usize,
+    profile: PackProfile,
+    use_hadamard: bool,
+    fast_per_row: bool,
+    enable_smooth_wdown: bool,
+    use_hadamard_2pass: bool,
+    overwrite: bool,
+) -> Result<StandalonePackReport, String> {
     if enable_smooth_wdown && profile == PackProfile::Unified {
         return Err(
             "--fast-per-row-smooth-wdown is incompatible with unified_fast_row".to_string(),
         );
     }
     let fast_per_row = fast_per_row || enable_smooth_wdown || profile == PackProfile::Unified;
+    if use_hadamard_2pass && (!use_hadamard || !fast_per_row) {
+        return Err(
+            "--hadamard-2pass requires Hadamard transform and fast-per-row layout".to_string(),
+        );
+    }
     let t0 = Instant::now();
     let threads = num_threads.max(1);
 
@@ -719,6 +779,7 @@ pub fn convert_hf_to_standalone_geru_with_options_overwrite(
         use_hadamard,
         fast_per_row,
         enable_smooth_wdown,
+        use_hadamard_2pass,
     );
     gpu_transform.write_kv_map(&mut kv_map);
 

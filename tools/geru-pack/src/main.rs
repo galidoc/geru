@@ -22,7 +22,7 @@ use geru_format::{
 use geru_pack::compare::{compare_standalone_vs_gguf, CompareAuditReport};
 use geru_pack::gguf_convert::convert_gguf_to_standalone_geru_with_options_overwrite;
 use geru_pack::hf_convert::{
-    convert_hf_to_standalone_geru_with_options_overwrite, StandalonePackReport,
+    convert_hf_to_standalone_geru_with_options_overwrite_ex, StandalonePackReport,
 };
 use geru_pack::{hex_sha256, inspect_gpu_vram_summary, verify_geru_file, PackProfile};
 
@@ -36,10 +36,11 @@ fn print_usage() {
     println!("GERu-Pack: Standalone Multimodal .geru v0.1 Converter, Inspector, Verifier & Comparator");
     println!("=======================================================================================");
     println!("Subcommands:");
-    println!("  geru-pack convert <hf_dir_or_gguf> -o <output.geru> [--no-fast-per-row] [--fast-per-row-smooth-wdown] [--no-hadamard] [--force] [--threads N]");
+    println!("  geru-pack convert <hf_dir_or_gguf> -o <output.geru> [--no-fast-per-row] [--fast-per-row-smooth-wdown] [--hadamard-2pass] [--no-hadamard] [--force] [--threads N]");
     println!("      (default)                   Unified CPU+GPU zero-copy layout (`geru.layout = \"unified_fast_row\"`, H_128)");
     println!("      --no-fast-per-row           Opt out of unified_fast_row and pack group128_strict instead (mutually exclusive with --fast-per-row*)");
     println!("      --fast-per-row-smooth-wdown Opt-in SmoothQuant W_down with 2-pass H_128 (HF & GGUF -> .geru)");
+    println!("      --hadamard-2pass            Opt-in 2-pass transposed H_128 on {{qkv, wo, gate_up}} (requires unified/fast-per-row + Hadamard)");
     println!("  geru-pack inspect <file.geru>");
     println!("  geru-pack verify  <file.geru> [--source <hf_dir_or_gguf>]");
     println!("  geru-pack compare <standalone.geru> <reference.gguf> [--json <report.json>] [--threads N]");
@@ -197,10 +198,7 @@ fn cmd_convert(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let effective_fast_per_row = fast_per_row || profile == PackProfile::Unified;
 
     let report: StandalonePackReport = if is_hf_source {
-        if use_hadamard_2pass {
-            return Err("--hadamard-2pass is currently supported only for GGUF -> .geru conversion".into());
-        }
-        convert_hf_to_standalone_geru_with_options_overwrite(
+        convert_hf_to_standalone_geru_with_options_overwrite_ex(
             &source,
             &output,
             threads,
@@ -208,6 +206,7 @@ fn cmd_convert(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             effective_hadamard,
             effective_fast_per_row,
             fast_per_row_smooth_wdown,
+            use_hadamard_2pass,
             force,
         )?
     } else {
@@ -256,7 +255,7 @@ fn cmd_convert(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         reduction
     );
     println!(
-        "   Layers Region      : {:.2} MiB (offset {} .. {}) — token_embd strictly outside!",
+        "   Layers Region      : {:.2} MiB (offset {} .. {}) (token_embd outside layers_region)",
         layers_mib,
         report.header.layers_region_offset,
         report.header.layers_region_offset + report.header.layers_region_byte_len
@@ -306,7 +305,7 @@ fn cmd_inspect(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
         println!("==========================================================================================");
         println!(
-            "   GERu Standalone Container Inspection — {} (v{}.{})",
+            "   GERu Standalone Container Inspection: {} (v{}.{})",
             geru_format::sanitize_for_terminal(&geru_rt::fs_util::display_repo_relative(&path)),
             hdr.version_major,
             hdr.version_minor
@@ -640,14 +639,14 @@ fn print_compare_report(r: &CompareAuditReport, json_out: Option<&Path>) {
         r.token_embd.min_row_cosine
     );
     println!(
-        "                     FP16 Subnormal Range (<2^-14): {} elems ({} flushed to 0 in FP16!) | Normal max|Δ|={:.3e} | Mean|Δ|={:.3e}",
+        "                     FP16 Subnormal Range (<2^-14): {} elems ({} flushed to 0 in FP16) | Normal max|diff|={:.3e} | Mean|diff|={:.3e}",
         r.token_embd.fp16_subnormal_range_elems,
         r.token_embd.fp16_underflow_to_zero_elems,
         r.token_embd.normal_range_max_abs_diff,
         r.token_embd.mean_abs_diff
     );
     println!(
-        "  [4. 1D RMSNorms]   {} tensors ({} elems) | Exact f32 Tensors = {}/{} | Max|Δ| = {:.3e} | Min Cos = {:.10}",
+        "  [4. 1D RMSNorms]   {} tensors ({} elems) | Exact f32 Tensors = {}/{} | Max|diff| = {:.3e} | Min Cos = {:.10}",
         r.norms_1d.tensor_count,
         r.norms_1d.total_elements,
         r.norms_1d.exact_f32_equal_tensors,
@@ -659,7 +658,7 @@ fn print_compare_report(r: &CompareAuditReport, json_out: Option<&Path>) {
     let rq = &r.gemm_matrices.rowq8_tetrad_u8_f32;
     let bq = &r.gemm_matrices.blockq8_tetrad_u8_f16;
     println!(
-        "  [5. GEMM Panels]   {} matrices ({:.1}M elems) | Exact u8={:.2}% | |Δq|<=1: {:.4}% | |Δq|<=2: {:.5}% | max|Δq|={}",
+        "  [5. GEMM Panels]   {} matrices ({:.1}M elems) | Exact u8={:.2}% | |dq|<=1: {:.4}% | |dq|<=2: {:.5}% | max|dq|={}",
         g.matrix_count,
         g.total_elements as f64 / 1e6,
         g.exact_u8_byte_match_pct,
@@ -677,7 +676,7 @@ fn print_compare_report(r: &CompareAuditReport, json_out: Option<&Path>) {
         g.max_rel_scale_diff
     );
     println!(
-        "                     - Rowq8   ({:>3} mats): Exact u8={:.2}% | |Δq|<=1={:.4}% | max|Δq|={} | Dequant Cos Mean={:.9} Min={:.9}",
+        "                     - Rowq8   ({:>3} mats): Exact u8={:.2}% | |dq|<=1={:.4}% | max|dq|={} | Dequant Cos Mean={:.9} Min={:.9}",
         rq.matrix_count,
         rq.exact_u8_byte_match_pct,
         rq.within_1_lsb_pct,
@@ -686,7 +685,7 @@ fn print_compare_report(r: &CompareAuditReport, json_out: Option<&Path>) {
         rq.dequant_cosine_min
     );
     println!(
-        "                     - Blockq8 ({:>3} mats): Exact u8={:.2}% | |Δq|<=1={:.4}% | max|Δq|={} | Dequant Cos Mean={:.9} Min={:.9}",
+        "                     - Blockq8 ({:>3} mats): Exact u8={:.2}% | |dq|<=1={:.4}% | max|dq|={} | Dequant Cos Mean={:.9} Min={:.9}",
         bq.matrix_count,
         bq.exact_u8_byte_match_pct,
         bq.within_1_lsb_pct,

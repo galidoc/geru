@@ -209,6 +209,11 @@ pub fn convert_gguf_to_standalone_geru_with_options_overwrite(
     }
     let effective_fast_per_row =
         fast_per_row || enable_smooth_wdown || profile == PackProfile::Unified;
+    if use_hadamard_2pass && (!use_hadamard || !effective_fast_per_row) {
+        return Err(
+            "--hadamard-2pass requires Hadamard transform and fast-per-row layout".to_string(),
+        );
+    }
 
     let t0 = Instant::now();
     let threads = num_threads.max(1);
