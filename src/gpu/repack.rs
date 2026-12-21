@@ -1517,32 +1517,80 @@ enum GlobalStreamSource<'a> {
     F32Ones(usize),
 }
 
-fn extract_u32_array_meta(meta: &crate::gguf::GgufMetadata, keys_to_try: &[String]) -> Vec<u32> {
-    for k in keys_to_try {
-        let Some(arr) = meta.get(k).and_then(|v| v.as_array()) else {
+/// Validates that `dims` has at most `MAX_MRL_DIMS_LEN` entries, is strictly ascending and
+/// positive, and has no entry exceeding `hidden_size`.
+pub fn validate_mrl_dims_for_hidden(dims: &[u32], hidden_size: u32) -> Result<(), String> {
+    if dims.len() > crate::gguf::MAX_MRL_DIMS_LEN {
+        return Err(format!(
+            "mrl_dims length {} exceeds MAX_MRL_DIMS_LEN ({})",
+            dims.len(),
+            crate::gguf::MAX_MRL_DIMS_LEN
+        ));
+    }
+    let mut prev = 0u32;
+    for &d in dims {
+        if d == 0 {
+            return Err("mrl_dims entries must be positive (got 0)".to_string());
+        }
+        if d <= prev {
+            return Err(format!(
+                "mrl_dims must be strictly ascending without duplicates (got {} after {})",
+                d, prev
+            ));
+        }
+        if d > hidden_size {
+            return Err(format!(
+                "mrl_dims entry {} exceeds hidden_size ({})",
+                d, hidden_size
+            ));
+        }
+        prev = d;
+    }
+    Ok(())
+}
+
+/// Extracts `mrl_dims` from GGUF metadata (`text.mrl_dims`, `<arch>.mrl_dims`, or `mrl_dims`).
+pub fn extract_gguf_mrl_dims(
+    meta: &crate::gguf::GgufMetadata,
+    architecture: &str,
+) -> Result<Vec<u32>, String> {
+    let keys_to_try = [
+        keys::TEXT_MRL_DIMS.to_string(),
+        format!("{architecture}.mrl_dims"),
+        "mrl_dims".to_string(),
+    ];
+    for k in &keys_to_try {
+        let Some(val) = meta.get(k) else {
             continue;
         };
+        let Some(arr) = val.as_array() else {
+            return Err(format!(
+                "Invalid GGUF metadata '{}': expected array of positive u32 values",
+                geru_format::sanitize_for_terminal(k)
+            ));
+        };
         let mut out = Vec::with_capacity(arr.len());
-        let mut ok = true;
         for item in arr {
-            match item {
-                crate::gguf::GgufValue::U32(v) => out.push(*v),
-                crate::gguf::GgufValue::I32(v) if *v >= 0 => out.push(*v as u32),
-                crate::gguf::GgufValue::U64(v) if *v <= u32::MAX as u64 => out.push(*v as u32),
+            let parsed = match item {
+                crate::gguf::GgufValue::U32(v) => Some(*v),
+                crate::gguf::GgufValue::I32(v) if *v >= 0 => Some(*v as u32),
+                crate::gguf::GgufValue::U64(v) if *v <= u32::MAX as u64 => Some(*v as u32),
                 crate::gguf::GgufValue::I64(v) if *v >= 0 && *v <= u32::MAX as i64 => {
-                    out.push(*v as u32)
+                    Some(*v as u32)
                 }
-                _ => {
-                    ok = false;
-                    break;
-                }
-            }
+                _ => None,
+            };
+            let Some(v) = parsed else {
+                return Err(format!(
+                    "Invalid GGUF metadata '{}': contains non-u32 entry",
+                    geru_format::sanitize_for_terminal(k)
+                ));
+            };
+            out.push(v);
         }
-        if ok {
-            return out;
-        }
+        return Ok(out);
     }
-    Vec::new()
+    Ok(Vec::new())
 }
 
 /// Atomically converts a GGUF checkpoint directly into a standalone `.geru` container (`Unified`
@@ -1573,6 +1621,7 @@ pub fn write_standalone_gguf_geru_atomic<'a>(
         None,
         Some(source_manifest_sha256),
         true,
+        None,
     )
 }
 
@@ -1603,6 +1652,41 @@ pub fn write_standalone_gguf_geru_atomic_with_overwrite<'a>(
         None,
         Some(source_manifest_sha256),
         overwrite,
+        None,
+    )
+}
+
+/// Atomically converts a GGUF checkpoint directly into a standalone `.geru` container
+/// with explicit overwrite control and optional CLI-configured `mrl_dims`.
+#[allow(clippy::too_many_arguments)]
+pub fn write_standalone_gguf_geru_atomic_with_mrl_dims<'a>(
+    src_path: &Path,
+    dest_path: &Path,
+    model: &GgufModel,
+    tokenizer: &GgufTokenizer,
+    mmap: &'a MemoryMappedModel,
+    pinned_norms: &'a [PinnedLayerNorms],
+    pinned_output_norm: &'a [f32],
+    plan: &GpuOnloadPlan,
+    num_threads: usize,
+    source_manifest_sha256: [u8; 32],
+    overwrite: bool,
+    explicit_mrl_dims: &[u32],
+) -> Result<(), String> {
+    write_gguf_geru_atomic_impl(
+        src_path,
+        dest_path,
+        model,
+        tokenizer,
+        mmap,
+        pinned_norms,
+        pinned_output_norm,
+        plan,
+        num_threads,
+        None,
+        Some(source_manifest_sha256),
+        overwrite,
+        Some(explicit_mrl_dims),
     )
 }
 
@@ -1620,6 +1704,7 @@ fn write_gguf_geru_atomic_impl<'a>(
     source_view: Option<&GeruContainerView<'_>>,
     explicit_manifest_sha256: Option<[u8; 32]>,
     overwrite: bool,
+    explicit_mrl_dims: Option<&[u32]>,
 ) -> Result<(), String> {
     let hp = &model.hyperparams;
     let d_model = hp.embedding_length;
@@ -1667,14 +1752,14 @@ fn write_gguf_geru_atomic_impl<'a>(
         kv.insert(k, v);
     }
 
-    let mrl_dims = extract_u32_array_meta(
-        &model.metadata,
-        &[
-            keys::TEXT_MRL_DIMS.to_string(),
-            format!("{}.mrl_dims", hp.architecture),
-            "mrl_dims".to_string(),
-        ],
-    );
+    let hidden_size = u32::try_from(d_model)
+        .map_err(|_| format!("embedding_length {} overflows u32", d_model))?;
+    let mrl_dims = match explicit_mrl_dims {
+        Some(dims) if !dims.is_empty() => dims.to_vec(),
+        _ => extract_gguf_mrl_dims(&model.metadata, &hp.architecture)?,
+    };
+    validate_mrl_dims_for_hidden(&mrl_dims, hidden_size)?;
+    let has_mrl_dims = !mrl_dims.is_empty();
     let pooling_str = match hp.pooling_type {
         PoolingType::None => "none",
         PoolingType::Mean => "mean",
@@ -2111,8 +2196,10 @@ fn write_gguf_geru_atomic_impl<'a>(
         }
     }
 
-    let flags =
-        FLAG_TEXT_BACKBONE | FLAG_MRL_SUPPORTED | FLAG_LAYER_GROUPED_4K | FLAG_GPU_DMA_READY;
+    let mut flags = FLAG_TEXT_BACKBONE | FLAG_LAYER_GROUPED_4K | FLAG_GPU_DMA_READY;
+    if has_mrl_dims {
+        flags |= FLAG_MRL_SUPPORTED;
+    }
     let mut writer = GeruStreamingWriter::begin(
         dest_path,
         flags,
@@ -2549,6 +2636,7 @@ mod tests {
             Some(&view),
             Some([0x11u8; 32]),
             true,
+            None,
         )
         .unwrap();
         let of = crate::fs_util::exclusive_read_open(&out_path).unwrap();
@@ -3123,6 +3211,7 @@ mod tests {
             Some(&view),
             Some([0x22u8; 32]),
             true,
+            None,
         )
         .unwrap();
 
@@ -3420,6 +3509,7 @@ mod tests {
             Some(&view),
             Some([0x33u8; 32]),
             true,
+            None,
         )
         .unwrap();
 
@@ -3689,6 +3779,7 @@ mod tests {
             Some(&view),
             Some([0x44u8; 32]),
             true,
+            None,
         )
         .unwrap();
 
@@ -3991,6 +4082,7 @@ mod tests {
             Some(&view),
             Some([0x55u8; 32]),
             true,
+            None,
         )
         .unwrap();
 
@@ -4767,6 +4859,7 @@ mod tests {
             Some(&view),
             Some([0x66u8; 32]),
             true,
+            None,
         )
         .unwrap();
         write_gguf_geru_atomic_impl(
@@ -4782,6 +4875,7 @@ mod tests {
             Some(&view),
             Some([0x77u8; 32]),
             true,
+            None,
         )
         .unwrap();
         write_gguf_geru_atomic_impl(
@@ -4797,6 +4891,7 @@ mod tests {
             Some(&view),
             Some([0x88u8; 32]),
             true,
+            None,
         )
         .unwrap();
 
@@ -4825,5 +4920,52 @@ mod tests {
         drop(mmap);
         drop(f);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_and_validate_gguf_mrl_dims_covers_valid_and_invalid_metadata() {
+        use crate::gguf::{GgufMetadata, GgufValue};
+
+        let mut meta = GgufMetadata::default();
+        assert_eq!(extract_gguf_mrl_dims(&meta, "qwen3").unwrap(), Vec::<u32>::new());
+
+        meta.values.insert(
+            "mrl_dims".into(),
+            GgufValue::Array(vec![GgufValue::U32(32), GgufValue::U32(64)]),
+        );
+        assert_eq!(extract_gguf_mrl_dims(&meta, "qwen3").unwrap(), vec![32, 64]);
+
+        meta.values.insert(
+            "qwen3.mrl_dims".into(),
+            GgufValue::Array(vec![GgufValue::I32(16), GgufValue::U64(32), GgufValue::I64(128)]),
+        );
+        assert_eq!(extract_gguf_mrl_dims(&meta, "qwen3").unwrap(), vec![16, 32, 128]);
+
+        meta.values.insert(
+            keys::TEXT_MRL_DIMS.into(),
+            GgufValue::Array(vec![GgufValue::U32(64), GgufValue::U32(128)]),
+        );
+        assert_eq!(extract_gguf_mrl_dims(&meta, "qwen3").unwrap(), vec![64, 128]);
+
+        let mut bad_type = GgufMetadata::default();
+        bad_type
+            .values
+            .insert("qwen3.mrl_dims".into(), GgufValue::String("32,64".into()));
+        assert!(extract_gguf_mrl_dims(&bad_type, "qwen3").is_err());
+
+        let mut bad_elem = GgufMetadata::default();
+        bad_elem
+            .values
+            .insert("qwen3.mrl_dims".into(), GgufValue::Array(vec![GgufValue::I32(-1)]));
+        assert!(extract_gguf_mrl_dims(&bad_elem, "qwen3").is_err());
+
+        assert!(validate_mrl_dims_for_hidden(&[], 128).is_ok());
+        assert!(validate_mrl_dims_for_hidden(&[32, 64, 128], 128).is_ok());
+        assert!(validate_mrl_dims_for_hidden(&[0, 32], 128).is_err());
+        assert!(validate_mrl_dims_for_hidden(&[32, 32], 128).is_err());
+        assert!(validate_mrl_dims_for_hidden(&[64, 32], 128).is_err());
+        assert!(validate_mrl_dims_for_hidden(&[32, 129], 128).is_err());
+        let too_many: Vec<u32> = (1..=(crate::gguf::MAX_MRL_DIMS_LEN as u32 + 1)).collect();
+        assert!(validate_mrl_dims_for_hidden(&too_many, 1024).is_err());
     }
 }

@@ -441,6 +441,10 @@ impl GeruEngine {
         self.scratchpad.reset_layer_for_seq_len(seq_len, false);
 
         let d_model = self.scratchpad.d_model;
+        let d_mrl = super::config::EngineConfig::resolve_mrl_dim(
+            self.config.mrl_dim,
+            self.effective_embedding_length(),
+        )?;
         let d_ffn = self.scratchpad.d_ffn;
         let n_heads = self.scratchpad.n_heads;
         let n_kv_heads = self.scratchpad.n_kv_heads;
@@ -981,7 +985,6 @@ impl GeruEngine {
             }
         }
 
-        let d_mrl = self.config.mrl_dim.unwrap_or(d_model);
         crate::diagnostics::set_stage(crate::diagnostics::ExecStage::Complete);
         crate::diagnostics::set_op(crate::diagnostics::ExecOp::None);
         Ok((MultiResEmbedding::from_raw_hidden(&pooled, d_mrl), flops))

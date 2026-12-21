@@ -557,9 +557,8 @@ impl VulkanGpuEngine {
         gpu_device: &crate::types::GpuDeviceSelector,
         fast_per_row: bool,
     ) -> Result<Self, String> {
-        if mrl_dim == Some(0) {
-            return Err("--mrl-dim must be a positive integer (got 0)".to_string());
-        }
+        crate::engine::EngineConfig::resolve_mrl_dim(mrl_dim, model.hyperparams.embedding_length)
+            .map_err(|e| e.to_string())?;
         Self::check_model_support(model)?;
         let hp = &model.hyperparams;
 

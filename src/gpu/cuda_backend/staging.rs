@@ -1130,11 +1130,7 @@ impl CudaGpuEngine {
     }
 
     pub fn set_mrl_dim(&mut self, mrl_dim: Option<usize>) -> Result<(), GeruError> {
-        if mrl_dim == Some(0) {
-            return Err(GeruError::InvalidConfig(
-                "--mrl-dim must be a positive integer (got 0)".to_string(),
-            ));
-        }
+        crate::engine::EngineConfig::resolve_mrl_dim(mrl_dim, self.d_model)?;
         let _ = self.ctx.make_current();
         if self.mrl_dim != mrl_dim {
             self.mrl_dim = mrl_dim;

@@ -331,6 +331,10 @@ impl GeruEngine {
             )));
         }
 
+        let d_mrl = super::config::EngineConfig::resolve_mrl_dim(
+            self.config.mrl_dim,
+            self.effective_embedding_length(),
+        )?;
         crate::diagnostics::set_stage(crate::diagnostics::ExecStage::EmbedForward);
         crate::diagnostics::set_pass_dims(total_seq_len, 1);
 
@@ -603,7 +607,6 @@ impl GeruEngine {
             normed
         };
 
-        let d_mrl = self.config.mrl_dim.unwrap_or(d_model);
         let embedding = MultiResEmbedding::from_raw_hidden(&final_normed, d_mrl);
         crate::diagnostics::set_stage(crate::diagnostics::ExecStage::Complete);
         crate::diagnostics::set_op(crate::diagnostics::ExecOp::None);
@@ -624,6 +627,10 @@ impl GeruEngine {
                 self.model.hyperparams.pooling_type
             )));
         }
+        let d_mrl = super::config::EngineConfig::resolve_mrl_dim(
+            self.config.mrl_dim,
+            self.effective_embedding_length(),
+        )?;
         crate::diagnostics::set_mode_from_str("late_chunk");
         crate::diagnostics::set_backend_from_str(self.active_backend());
         if chunks.is_empty() {
@@ -1064,7 +1071,6 @@ impl GeruEngine {
         crate::diagnostics::set_stage(crate::diagnostics::ExecStage::Pool);
         crate::diagnostics::set_op(crate::diagnostics::ExecOp::Pool);
         let output_norm_gamma = &self.pinned_output_norm;
-        let d_mrl = self.config.mrl_dim.unwrap_or(d_model);
         let mut embeddings = Vec::with_capacity(k_chunks);
 
         for &eos_p in &plan.chunk_eos_positions {

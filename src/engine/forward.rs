@@ -57,6 +57,10 @@ impl GeruEngine {
             }
         }
         let eff_mask = self.effective_attention_mask();
+        let d_mrl = super::config::EngineConfig::resolve_mrl_dim(
+            self.config.mrl_dim,
+            self.effective_embedding_length(),
+        )?;
 
         if let Some(ref mut gpu) = self.gpu {
             gpu.set_mrl_dim(self.config.mrl_dim)?;
@@ -1737,7 +1741,6 @@ impl GeruEngine {
         }
 
         // 5. Emit MultiResEmbedding container
-        let d_mrl = self.config.mrl_dim.unwrap_or(d_model);
         let embedding = MultiResEmbedding::from_raw_hidden(final_normed, d_mrl);
 
         if prof {

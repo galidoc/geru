@@ -607,9 +607,8 @@ impl CudaGpuEngine {
         fast_per_row: bool,
         fast_per_row_smooth_wdown: bool,
     ) -> Result<Self, String> {
-        if mrl_dim == Some(0) {
-            return Err("--mrl-dim must be a positive integer (got 0)".to_string());
-        }
+        crate::engine::EngineConfig::resolve_mrl_dim(mrl_dim, model.hyperparams.embedding_length)
+            .map_err(|e| e.to_string())?;
         if !Self::supports_model(model, standalone_view) {
             return Err(
                 "Model encoding, weight layout, or dimensions not covered by CUDA PTX v2 Tensor Core backend"

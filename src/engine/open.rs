@@ -141,6 +141,12 @@ impl GeruEngine {
         let tokenizer = GgufTokenizer::from_metadata(&model.metadata)?;
 
         let d_model = model.hyperparams.embedding_length.max(64);
+        let mrl_upper_bound = if model.hyperparams.embedding_length > 0 {
+            model.hyperparams.embedding_length
+        } else {
+            d_model
+        };
+        EngineConfig::resolve_mrl_dim(config.mrl_dim, mrl_upper_bound)?;
         crate::diagnostics::set_model_context(model.layers.len(), d_model, config.num_threads);
         let d_ffn = model.hyperparams.feed_forward_length.max(128);
         let n_heads = model.hyperparams.head_count.max(1);
@@ -515,6 +521,12 @@ impl GeruEngine {
             };
 
             let d_model = model.hyperparams.embedding_length.max(64);
+            let mrl_upper_bound = if model.hyperparams.embedding_length > 0 {
+                model.hyperparams.embedding_length
+            } else {
+                d_model
+            };
+            EngineConfig::resolve_mrl_dim(config.mrl_dim, mrl_upper_bound)?;
             crate::diagnostics::set_model_context(model.layers.len(), d_model, config.num_threads);
             let d_ffn = model.hyperparams.feed_forward_length.max(128);
             let n_heads = model.hyperparams.head_count.max(1);

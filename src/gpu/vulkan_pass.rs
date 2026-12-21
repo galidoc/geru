@@ -63,12 +63,7 @@ impl VulkanGpuEngine {
         let dev = ctx_arc.device;
         let fns = &ctx_arc.fns;
         let cmd = self.compute_cmd;
-        if self.mrl_dim == Some(0) {
-            return Err(GeruError::InvalidConfig(
-                "mrl_dim must be non-zero (got Some(0))".to_string(),
-            ));
-        }
-        let d_mrl = self.mrl_dim.unwrap_or(self.d_model).min(self.d_model);
+        let d_mrl = crate::engine::EngineConfig::resolve_mrl_dim(self.mrl_dim, self.d_model)?;
         let eff_pool = pool_type_override.unwrap_or(self.pooling_type);
         let pool_code = match eff_pool {
             PoolingType::LastToken => 0u32,
@@ -1840,12 +1835,7 @@ impl VulkanGpuEngine {
         crate::diagnostics::set_stage(crate::diagnostics::ExecStage::BatchForward);
         crate::diagnostics::set_pass_dims(total_tokens, seqs.len());
         if seqs.is_empty() || total_tokens == 0 {
-            if self.mrl_dim == Some(0) {
-                return Err(GeruError::InvalidConfig(
-                    "mrl_dim must be non-zero (got Some(0))".to_string(),
-                ));
-            }
-            let d_mrl = self.mrl_dim.unwrap_or(self.d_model).min(self.d_model);
+            let d_mrl = crate::engine::EngineConfig::resolve_mrl_dim(self.mrl_dim, self.d_model)?;
             let zeros = vec![0.0f32; d_mrl];
             return Ok((
                 vec![MultiResEmbedding::from_normalized_slice(&zeros); seqs.len()],
@@ -1883,12 +1873,7 @@ impl VulkanGpuEngine {
             AttentionMask::Bidirectional => 1u32,
             _ => 0u32,
         };
-        if self.mrl_dim == Some(0) {
-            return Err(GeruError::InvalidConfig(
-                "mrl_dim must be non-zero (got Some(0))".to_string(),
-            ));
-        }
-        let d_mrl = self.mrl_dim.unwrap_or(self.d_model).min(self.d_model);
+        let d_mrl = crate::engine::EngineConfig::resolve_mrl_dim(self.mrl_dim, self.d_model)?;
         // Keep `n1_target_opt = None` uniformly on Vulkan ragged-batch calls until multi-doc
         // `L1SliceTarget::Multi` shader support lands: collapsing only `seqs.len() == 1` breaks
         // solo-vs-in-batch bitwise equality (`test_batch_boundary_inclusive_doc_at_context_passes`).
@@ -2109,12 +2094,7 @@ impl VulkanGpuEngine {
         }
 
         let kv_blocked_copy = self.host_aux_u32.clone();
-        if self.mrl_dim == Some(0) {
-            return Err(GeruError::InvalidConfig(
-                "mrl_dim must be non-zero (got Some(0))".to_string(),
-            ));
-        }
-        let d_mrl = self.mrl_dim.unwrap_or(self.d_model).min(self.d_model);
+        let d_mrl = crate::engine::EngineConfig::resolve_mrl_dim(self.mrl_dim, self.d_model)?;
         let (pooled_flat, _) = self.execute_transformer_pass(
             mmap,
             layers_meta,

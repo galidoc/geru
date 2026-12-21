@@ -567,6 +567,8 @@ impl GpuEngine {
         fast_per_row: bool,
         fast_per_row_smooth_wdown: bool,
     ) -> Result<Self, String> {
+        crate::engine::EngineConfig::resolve_mrl_dim(mrl_dim, model.hyperparams.embedding_length)
+            .map_err(|e| e.to_string())?;
         let backend_ovr = crate::geru_env::gpu_backend_override();
         let effective_strict_cuda = strict_cuda
             || crate::geru_env::strict_cuda()
@@ -812,12 +814,16 @@ impl GpuEngine {
     }
 
     #[inline]
-    pub fn set_mrl_dim(&mut self, mrl_dim: Option<usize>) -> Result<(), GeruError> {
-        if mrl_dim == Some(0) {
-            return Err(GeruError::InvalidConfig(
-                "--mrl-dim must be a positive integer (got 0)".to_string(),
-            ));
+    pub fn d_model(&self) -> usize {
+        match self {
+            Self::Cuda(c) => c.d_model,
+            Self::Vulkan(v) => v.d_model,
         }
+    }
+
+    #[inline]
+    pub fn set_mrl_dim(&mut self, mrl_dim: Option<usize>) -> Result<(), GeruError> {
+        crate::engine::EngineConfig::resolve_mrl_dim(mrl_dim, self.d_model())?;
         match self {
             Self::Cuda(c) => c.set_mrl_dim(mrl_dim),
             Self::Vulkan(v) => {

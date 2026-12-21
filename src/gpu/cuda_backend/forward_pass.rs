@@ -363,12 +363,7 @@ impl CudaGpuEngine {
         let ctx_keep = Arc::clone(&self.ctx);
         let api = &ctx_keep.api;
 
-        if self.mrl_dim == Some(0) {
-            return Err(GeruError::InvalidConfig(
-                "mrl_dim must be non-zero (got Some(0))".to_string(),
-            ));
-        }
-        let d_mrl = self.mrl_dim.unwrap_or(self.d_model).min(self.d_model);
+        let d_mrl = crate::engine::EngineConfig::resolve_mrl_dim(self.mrl_dim, self.d_model)?;
         let eff_pool = pool_type_override.unwrap_or(self.pooling_type);
         let pool_code = match eff_pool {
             PoolingType::LastToken => 0u32,

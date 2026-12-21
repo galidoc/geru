@@ -378,6 +378,21 @@ impl EngineConfig {
             && (self.fast_per_row_smooth_wdown || crate::geru_env::gpu_fast_per_row_smooth_wdown())
     }
 
+    /// Resolves and validates `mrl_dim` against `d_model`, rejecting `0` or values `> d_model`.
+    #[inline]
+    pub fn resolve_mrl_dim(mrl_dim: Option<usize>, d_model: usize) -> Result<usize, GeruError> {
+        match mrl_dim {
+            None => Ok(d_model),
+            Some(0) => Err(GeruError::InvalidConfig(
+                "--mrl-dim must be a positive integer (got 0)".to_string(),
+            )),
+            Some(d) if d > d_model => Err(GeruError::InvalidConfig(format!(
+                "--mrl-dim ({d}) exceeds model embedding dimension d_model ({d_model})"
+            ))),
+            Some(d) => Ok(d),
+        }
+    }
+
     /// Validates mutually exclusive flags and memory ceiling invariants.
     pub fn validate_flags(&self) -> Result<(), GeruError> {
         if self.no_fast_per_row && (self.fast_per_row || self.fast_per_row_smooth_wdown) {
@@ -557,6 +572,22 @@ pub struct GeruEngine {
     pub gpu: Option<crate::gpu::GpuEngine>,
     /// Offline GPU transform metadata (pre-projection gamma folding and block H_128 rotation).
     pub gpu_transform: geru_format::GpuTransformSpec,
+}
+
+impl GeruEngine {
+    /// Returns the model's effective embedding dimension upper bound for MRL slicing.
+    ///
+    /// Keeps `embedding_length` authoritative even when the CPU scratchpad pads
+    /// `scratchpad.d_model` up to 64 floats for SIMD buffer alignment.
+    #[inline]
+    pub fn effective_embedding_length(&self) -> usize {
+        let emb_len = self.model.hyperparams.embedding_length;
+        if emb_len > 0 {
+            emb_len.min(self.scratchpad.d_model)
+        } else {
+            self.scratchpad.d_model
+        }
+    }
 }
 
 /// Validates a `.geru` container's mandatory `geru.layout` KV entry against `--no-fast-per-row`.

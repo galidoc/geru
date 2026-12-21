@@ -126,6 +126,10 @@ impl GeruEngine {
         &mut self,
         mut seqs: Vec<Vec<u32>>,
     ) -> Result<(Vec<MultiResEmbedding>, FlopCounter), GeruError> {
+        let d_mrl = super::config::EngineConfig::resolve_mrl_dim(
+            self.config.mrl_dim,
+            self.effective_embedding_length(),
+        )?;
         if seqs.is_empty() {
             return Ok((Vec::new(), FlopCounter::default()));
         }
@@ -211,7 +215,6 @@ impl GeruEngine {
         // skipped on the re-entry call (exactly one extra O(n) scan).
         if seqs.iter().any(|s| s.is_empty()) {
             let d_model = self.scratchpad.d_model;
-            let d_mrl = self.config.mrl_dim.unwrap_or(d_model);
             // Defined zero-vector result row: an all-zero hidden row through
             // the same `from_raw_hidden` pipeline as every other doc yields
             // fp32/fp16 all-zero, `int8_scale = 0.0`, binary all-clear (the
@@ -1517,7 +1520,10 @@ impl GeruEngine {
         crate::diagnostics::set_stage(crate::diagnostics::ExecStage::Pool);
         crate::diagnostics::set_op(crate::diagnostics::ExecOp::Pool);
         let output_norm_gamma = &self.pinned_output_norm;
-        let d_mrl = self.config.mrl_dim.unwrap_or(d_model);
+        let d_mrl = super::config::EngineConfig::resolve_mrl_dim(
+            self.config.mrl_dim,
+            self.effective_embedding_length(),
+        )?;
         let mut embeddings = Vec::with_capacity(batch_size);
 
         for m in 0..batch_size {

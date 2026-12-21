@@ -268,12 +268,7 @@ impl CudaGpuEngine {
         if seqs.is_empty() {
             return Ok((Vec::new(), FlopCounter::default()));
         }
-        if self.mrl_dim == Some(0) {
-            return Err(GeruError::InvalidConfig(
-                "mrl_dim must be non-zero (got Some(0))".to_string(),
-            ));
-        }
-        let d_mrl = self.mrl_dim.unwrap_or(self.d_model).min(self.d_model);
+        let d_mrl = crate::engine::EngineConfig::resolve_mrl_dim(self.mrl_dim, self.d_model)?;
         if total_tokens == 0 {
             let zeros = vec![0.0f32; d_mrl];
             return Ok((
@@ -379,12 +374,7 @@ impl CudaGpuEngine {
         crate::diagnostics::set_stage(crate::diagnostics::ExecStage::BatchForward);
         crate::diagnostics::set_pass_dims(total_tokens, seqs.len());
         if seqs.is_empty() || total_tokens == 0 {
-            if self.mrl_dim == Some(0) {
-                return Err(GeruError::InvalidConfig(
-                    "mrl_dim must be non-zero (got Some(0))".to_string(),
-                ));
-            }
-            let d_mrl = self.mrl_dim.unwrap_or(self.d_model).min(self.d_model);
+            let d_mrl = crate::engine::EngineConfig::resolve_mrl_dim(self.mrl_dim, self.d_model)?;
             let zeros = vec![0.0f32; d_mrl];
             return Ok((
                 vec![MultiResEmbedding::from_normalized_slice(&zeros); seqs.len()],
@@ -486,12 +476,7 @@ impl CudaGpuEngine {
                 (2u32, v)
             }
         };
-        if self.mrl_dim == Some(0) {
-            return Err(GeruError::InvalidConfig(
-                "mrl_dim must be non-zero (got Some(0))".to_string(),
-            ));
-        }
-        let d_mrl = self.mrl_dim.unwrap_or(self.d_model).min(self.d_model);
+        let d_mrl = crate::engine::EngineConfig::resolve_mrl_dim(self.mrl_dim, self.d_model)?;
         let l1_targets_arg = if apply_l1_collapse {
             Some((target_indices.as_slice(), q_slice_positions.as_slice()))
         } else {
@@ -851,12 +836,7 @@ impl CudaGpuEngine {
             pool_indices.push(eos_pos as u32);
             pool_indices.push((eos_pos + 1) as u32);
         }
-        if self.mrl_dim == Some(0) {
-            return Err(GeruError::InvalidConfig(
-                "mrl_dim must be non-zero (got Some(0))".to_string(),
-            ));
-        }
-        let d_mrl = self.mrl_dim.unwrap_or(self.d_model).min(self.d_model);
+        let d_mrl = crate::engine::EngineConfig::resolve_mrl_dim(self.mrl_dim, self.d_model)?;
         let (pooled_flat, _) = self.execute_transformer_pass(
             mmap,
             seq_len,
