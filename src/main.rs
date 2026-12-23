@@ -923,7 +923,15 @@ fn run_inference(
             "Late chunking forward pass error",
         )?;
         let elapsed = total_start.elapsed();
-        let d_mrl = engine.config.mrl_dim.unwrap_or(engine.scratchpad.d_model);
+        let d_mrl = chunk_vecs
+            .first()
+            .map(|e| e.dim)
+            .unwrap_or_else(|| {
+                engine
+                    .config
+                    .mrl_dim
+                    .unwrap_or_else(|| engine.effective_embedding_length())
+            });
         if let Some(log) = diag_log {
             log.log_event(
                 "complete",
@@ -1006,7 +1014,12 @@ fn run_inference(
             let dim = embeddings
                 .first()
                 .map(|e| e.dim)
-                .unwrap_or_else(|| engine.config.mrl_dim.unwrap_or(engine.scratchpad.d_model));
+                .unwrap_or_else(|| {
+                    engine
+                        .config
+                        .mrl_dim
+                        .unwrap_or_else(|| engine.effective_embedding_length())
+                });
             let emb_arrays: Vec<String> = embeddings
                 .iter()
                 .map(|e| format_f32_array(&e.fp32))
