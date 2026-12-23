@@ -612,7 +612,7 @@ pub fn convert_hf_to_standalone_geru_with_options_overwrite(
     enable_smooth_wdown: bool,
     overwrite: bool,
 ) -> Result<StandalonePackReport, String> {
-    convert_hf_to_standalone_geru_with_options_overwrite_ex(
+    convert_hf_to_standalone_geru_with_mrl_dims_ex(
         hf_path,
         output_path,
         num_threads,
@@ -622,6 +622,7 @@ pub fn convert_hf_to_standalone_geru_with_options_overwrite(
         enable_smooth_wdown,
         false,
         overwrite,
+        &[],
     )
 }
 
@@ -637,6 +638,61 @@ pub fn convert_hf_to_standalone_geru_with_options_overwrite_ex(
     enable_smooth_wdown: bool,
     use_hadamard_2pass: bool,
     overwrite: bool,
+) -> Result<StandalonePackReport, String> {
+    convert_hf_to_standalone_geru_with_mrl_dims_ex(
+        hf_path,
+        output_path,
+        num_threads,
+        profile,
+        use_hadamard,
+        fast_per_row,
+        enable_smooth_wdown,
+        use_hadamard_2pass,
+        overwrite,
+        &[],
+    )
+}
+
+/// Full HuggingFace `.safetensors` -> standalone `.geru` converter with explicit overwrite and MRL dimension list.
+#[allow(clippy::too_many_arguments)]
+pub fn convert_hf_to_standalone_geru_with_mrl_dims(
+    hf_path: &Path,
+    output_path: &Path,
+    num_threads: usize,
+    profile: PackProfile,
+    use_hadamard: bool,
+    fast_per_row: bool,
+    enable_smooth_wdown: bool,
+    overwrite: bool,
+    mrl_dims: &[u32],
+) -> Result<StandalonePackReport, String> {
+    convert_hf_to_standalone_geru_with_mrl_dims_ex(
+        hf_path,
+        output_path,
+        num_threads,
+        profile,
+        use_hadamard,
+        fast_per_row,
+        enable_smooth_wdown,
+        false,
+        overwrite,
+        mrl_dims,
+    )
+}
+
+/// Full HuggingFace `.safetensors` -> standalone `.geru` converter with opt-in 2-pass `H_128`, overwrite, and MRL dimension list.
+#[allow(clippy::too_many_arguments)]
+pub fn convert_hf_to_standalone_geru_with_mrl_dims_ex(
+    hf_path: &Path,
+    output_path: &Path,
+    num_threads: usize,
+    profile: PackProfile,
+    use_hadamard: bool,
+    fast_per_row: bool,
+    enable_smooth_wdown: bool,
+    use_hadamard_2pass: bool,
+    overwrite: bool,
+    mrl_dims: &[u32],
 ) -> Result<StandalonePackReport, String> {
     if enable_smooth_wdown && profile == PackProfile::Unified {
         return Err(
@@ -704,7 +760,7 @@ pub fn convert_hf_to_standalone_geru_with_options_overwrite_ex(
     let discovered_layers = u32::try_from(discovered_layers_i32)
         .map_err(|_| "discovered_layers overflows u32".to_string())?;
 
-    let (general_spec, text_spec, extra_text_kv, vision_opt, audio_opt) =
+    let (general_spec, mut text_spec, extra_text_kv, vision_opt, audio_opt) =
         extract_hf_model_specs(
             root_dir,
             &cfg_json,
@@ -713,6 +769,10 @@ pub fn convert_hf_to_standalone_geru_with_options_overwrite_ex(
             discovered_layers,
             &bundle,
         )?;
+    crate::validate_mrl_dims_for_hidden(mrl_dims, text_spec.hidden_size)?;
+    if !mrl_dims.is_empty() {
+        text_spec.mrl_dims = mrl_dims.to_vec();
+    }
 
     let tokenizer_spec = extract_hf_tokenizer_spec_with_cached(
         root_dir,

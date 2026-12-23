@@ -20,6 +20,37 @@ use geru_format::{
     FLAG_GPU_DMA_READY, FLAG_HAS_SIGNATURE, HEADER_MAGIC, MAX_KV_KEY_LEN, MAX_LAYER_INDEX,
 };
 
+/// Parses a comma-separated `--mrl-dims` CLI string into strictly ascending positive dimensions.
+pub fn parse_mrl_dims_arg(raw: &str) -> Result<Vec<u32>, String> {
+    if raw.trim().is_empty() {
+        return Err("mrl_dims argument must not be empty".to_string());
+    }
+    let mut dims = Vec::new();
+    for part in raw.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            return Err("mrl_dims contains an empty entry".to_string());
+        }
+        if dims.len() >= geru_rt::gguf::MAX_MRL_DIMS_LEN {
+            return Err(format!(
+                "mrl_dims length exceeds MAX_MRL_DIMS_LEN ({})",
+                geru_rt::gguf::MAX_MRL_DIMS_LEN
+            ));
+        }
+        let val: u32 = token
+            .parse()
+            .map_err(|e| format!("invalid mrl_dims entry '{}': {}", sanitize_for_terminal(token), e))?;
+        dims.push(val);
+    }
+    validate_mrl_dims_for_hidden(&dims, u32::MAX)?;
+    Ok(dims)
+}
+
+/// Validates that all configured MRL dimensions are strictly ascending, positive, and `<= hidden_size`.
+pub fn validate_mrl_dims_for_hidden(dims: &[u32], hidden_size: u32) -> Result<(), String> {
+    geru_rt::gpu::repack::validate_mrl_dims_for_hidden(dims, hidden_size)
+}
+
 /// Sanitizes an untrusted model display name (`general.name`) by stripping control and BiDi
 /// override/isolate characters, enforcing `<= MAX_KV_KEY_LEN` UTF-8 bytes, and falling back to
 /// `"model"` when the trimmed result is empty.
@@ -361,4 +392,36 @@ pub fn verify_geru_file(geru_path: &Path, explicit_source: Option<&Path>) -> Res
         "[GERU-SECURITY] unrecognized or unsupported .geru magic in '{}'",
         sanitize_for_terminal(&geru_rt::fs_util::display_repo_relative(geru_path))
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_mrl_dims_arg, validate_mrl_dims_for_hidden};
+
+    #[test]
+    fn parse_and_validate_mrl_dims_accepts_valid_and_rejects_malformed() {
+        assert_eq!(parse_mrl_dims_arg("32,64,128").unwrap(), vec![32, 64, 128]);
+        assert_eq!(parse_mrl_dims_arg(" 32 , 64 , 128 ").unwrap(), vec![32, 64, 128]);
+        assert_eq!(parse_mrl_dims_arg("128").unwrap(), vec![128]);
+
+        assert!(validate_mrl_dims_for_hidden(&[], 128).is_ok());
+        assert!(validate_mrl_dims_for_hidden(&[32, 64, 128], 128).is_ok());
+
+        for bad in ["", "   ", "32,,64", "32, ,64", "32,", ",32", "0", "0,32", "abc", "32,abc", "-8", "32,32", "64,32"] {
+            assert!(
+                parse_mrl_dims_arg(bad).is_err(),
+                "expected parse_mrl_dims_arg({bad:?}) to fail"
+            );
+        }
+
+        let too_many_str = (1..=65).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+        assert!(parse_mrl_dims_arg(&too_many_str).is_err());
+
+        let too_many_vec: Vec<u32> = (1..=65).collect();
+        assert!(validate_mrl_dims_for_hidden(&too_many_vec, 128).is_err());
+        assert!(validate_mrl_dims_for_hidden(&[0, 32], 128).is_err());
+        assert!(validate_mrl_dims_for_hidden(&[32, 32], 128).is_err());
+        assert!(validate_mrl_dims_for_hidden(&[64, 32], 128).is_err());
+        assert!(validate_mrl_dims_for_hidden(&[32, 64, 129], 128).is_err());
+    }
 }

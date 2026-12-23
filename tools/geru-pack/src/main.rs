@@ -20,11 +20,11 @@ use geru_format::{
     TokenizerMetadataSpec, HEADER_MAGIC,
 };
 use geru_pack::compare::{compare_standalone_vs_gguf, CompareAuditReport};
-use geru_pack::gguf_convert::convert_gguf_to_standalone_geru_with_options_overwrite;
+use geru_pack::gguf_convert::convert_gguf_to_standalone_geru_with_mrl_dims;
 use geru_pack::hf_convert::{
-    convert_hf_to_standalone_geru_with_options_overwrite_ex, StandalonePackReport,
+    convert_hf_to_standalone_geru_with_mrl_dims_ex, StandalonePackReport,
 };
-use geru_pack::{hex_sha256, inspect_gpu_vram_summary, verify_geru_file, PackProfile};
+use geru_pack::{hex_sha256, inspect_gpu_vram_summary, parse_mrl_dims_arg, verify_geru_file, PackProfile};
 
 fn default_threads() -> usize {
     std::thread::available_parallelism()
@@ -36,8 +36,9 @@ fn print_usage() {
     println!("GERu-Pack: Standalone Multimodal .geru v0.1 Converter, Inspector, Verifier & Comparator");
     println!("=======================================================================================");
     println!("Subcommands:");
-    println!("  geru-pack convert <hf_dir_or_gguf> -o <output.geru> [--no-fast-per-row] [--fast-per-row-smooth-wdown] [--hadamard-2pass] [--no-hadamard] [--force] [--threads N]");
+    println!("  geru-pack convert <hf_dir_or_gguf> -o <output.geru> [--mrl-dims <d1,d2,...>] [--no-fast-per-row] [--fast-per-row-smooth-wdown] [--hadamard-2pass] [--no-hadamard] [--force] [--threads N]");
     println!("      (default)                   Unified CPU+GPU zero-copy layout (`geru.layout = \"unified_fast_row\"`, H_128)");
+    println!("      --mrl-dims <dims>           Comma-separated strictly ascending positive MRL dimensions");
     println!("      --no-fast-per-row           Opt out of unified_fast_row and pack group128_strict instead (mutually exclusive with --fast-per-row*)");
     println!("      --fast-per-row-smooth-wdown Opt-in SmoothQuant W_down with 2-pass H_128 (HF & GGUF -> .geru)");
     println!("      --hadamard-2pass            Opt-in 2-pass transposed H_128 on {{qkv, wo, gate_up}} (requires unified/fast-per-row + Hadamard)");
@@ -59,6 +60,7 @@ fn cmd_convert(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut fast_per_row_explicit = false;
     let mut fast_per_row_smooth_wdown = false;
     let mut no_fast_per_row = false;
+    let mut mrl_dims: Vec<u32> = Vec::new();
 
     let mut i = 0usize;
     while i < args.len() {
@@ -96,6 +98,19 @@ fn cmd_convert(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 no_fast_per_row = true;
                 fast_per_row = false;
                 i += 1;
+            }
+            "--mrl-dims" => {
+                if i + 1 >= args.len() {
+                    return Err("--mrl-dims requires a comma-separated list of positive integers".into());
+                }
+                mrl_dims = parse_mrl_dims_arg(&args[i + 1]).map_err(|e| {
+                    format!(
+                        "invalid --mrl-dims '{}': {}",
+                        geru_format::sanitize_for_terminal(&args[i + 1]),
+                        e
+                    )
+                })?;
+                i += 2;
             }
             "--threads" | "-t" if i + 1 < args.len() => {
                 let parsed: usize = args[i + 1].parse()?;
@@ -198,7 +213,7 @@ fn cmd_convert(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let effective_fast_per_row = fast_per_row || profile == PackProfile::Unified;
 
     let report: StandalonePackReport = if is_hf_source {
-        convert_hf_to_standalone_geru_with_options_overwrite_ex(
+        convert_hf_to_standalone_geru_with_mrl_dims_ex(
             &source,
             &output,
             threads,
@@ -208,9 +223,10 @@ fn cmd_convert(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             fast_per_row_smooth_wdown,
             use_hadamard_2pass,
             force,
+            &mrl_dims,
         )?
     } else {
-        convert_gguf_to_standalone_geru_with_options_overwrite(
+        convert_gguf_to_standalone_geru_with_mrl_dims(
             &source,
             &output,
             threads,
@@ -220,6 +236,7 @@ fn cmd_convert(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             fast_per_row_smooth_wdown,
             use_hadamard_2pass,
             force,
+            &mrl_dims,
         )?
     };
 
@@ -243,6 +260,9 @@ fn cmd_convert(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "   Backbone           : {} layers | d_model={} | vocab={} | tensors={}",
         report.layer_count, report.hidden_size, report.vocab_size, report.tensor_count
     );
+    if !mrl_dims.is_empty() {
+        println!("   MRL Dims           : {:?}", mrl_dims);
+    }
     println!(
         "   Source Size        : {:.2} MiB ({:.2} GiB)",
         src_mib,
@@ -320,6 +340,12 @@ fn cmd_inspect(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         println!(
             "   Flags / Modalities  : flags={:#x} | modality_mask={:#x} | page_align={} B",
             hdr.flags, hdr.modality_mask, hdr.page_align
+        );
+        let mrl_supported = (hdr.flags & geru_format::FLAG_MRL_SUPPORTED) != 0;
+        let mrl_dims_ref: &[u32] = text.as_ref().map(|tx| tx.mrl_dims.as_slice()).unwrap_or(&[]);
+        println!(
+            "   MRL Support         : FLAG_MRL_SUPPORTED={} (mrl_supported={}) | text.mrl_dims={:?}",
+            mrl_supported, mrl_supported, mrl_dims_ref
         );
         println!(
             "   Sections            : KV=[{}..+{} B ({} keys)] | TOC=[{}..+{} B ({} tensors)] | DataOffset={}",

@@ -11,7 +11,8 @@ use std::time::Instant;
 use geru_format::{
     keys, reject_if_symlink, sha256_slices, GeneralMetadataSpec, GeruKvValue, GeruStreamingWriter,
     GeruTensorPlan, ModalityDomain, StorageEncoding, TensorRole, TextModalitySpec,
-    TokenizerMetadataSpec, FLAG_LAYER_GROUPED_4K, FLAG_TEXT_BACKBONE, MODALITY_TEXT,
+    TokenizerMetadataSpec, FLAG_LAYER_GROUPED_4K, FLAG_MRL_SUPPORTED, FLAG_TEXT_BACKBONE,
+    MODALITY_TEXT,
 };
 use geru_rt::gguf::{GgufModel, GgufValue, PoolingType};
 use geru_rt::quant::{bf16_to_f32, f16_to_f32};
@@ -202,6 +203,34 @@ pub fn convert_gguf_to_standalone_geru_with_options_overwrite(
     use_hadamard_2pass: bool,
     overwrite: bool,
 ) -> Result<StandalonePackReport, String> {
+    convert_gguf_to_standalone_geru_with_mrl_dims(
+        gguf_path,
+        output_path,
+        num_threads,
+        profile,
+        use_hadamard,
+        fast_per_row,
+        enable_smooth_wdown,
+        use_hadamard_2pass,
+        overwrite,
+        &[],
+    )
+}
+
+/// Extended GGUF -> standalone `.geru` converter with explicit overwrite and MRL dimension list.
+#[allow(clippy::too_many_arguments)]
+pub fn convert_gguf_to_standalone_geru_with_mrl_dims(
+    gguf_path: &Path,
+    output_path: &Path,
+    num_threads: usize,
+    profile: PackProfile,
+    use_hadamard: bool,
+    fast_per_row: bool,
+    enable_smooth_wdown: bool,
+    use_hadamard_2pass: bool,
+    overwrite: bool,
+    mrl_dims: &[u32],
+) -> Result<StandalonePackReport, String> {
     if enable_smooth_wdown && profile == PackProfile::Unified {
         return Err(
             "--fast-per-row-smooth-wdown is incompatible with unified_fast_row".to_string(),
@@ -235,6 +264,17 @@ pub fn convert_gguf_to_standalone_geru_with_options_overwrite(
 
     let source_manifest_sha256 =
         compute_gguf_manifest_sha256_from_parsed(file_len, bytes, &model);
+    let hidden_size = u32::try_from(model.hyperparams.embedding_length)
+        .map_err(|_| "hidden_size overflows u32".to_string())?;
+    let effective_mrl_dims: Vec<u32> = if !mrl_dims.is_empty() {
+        mrl_dims.to_vec()
+    } else {
+        geru_rt::gpu::repack::extract_gguf_mrl_dims(
+            &model.metadata,
+            &model.hyperparams.architecture,
+        )?
+    };
+    crate::validate_mrl_dims_for_hidden(&effective_mrl_dims, hidden_size)?;
 
     if profile == PackProfile::Gpu || profile == PackProfile::Unified {
         if geru_rt::gpu::repack::supports_onload_gpu_tc_i8(&model, None) {
@@ -267,7 +307,7 @@ pub fn convert_gguf_to_standalone_geru_with_options_overwrite(
                     use_hadamard,
                     use_hadamard_2pass,
                 )?;
-                geru_rt::gpu::repack::write_standalone_gguf_geru_atomic_with_overwrite(
+                geru_rt::gpu::repack::write_standalone_gguf_geru_atomic_with_mrl_dims(
                     gguf_path,
                     output_path,
                     &model,
@@ -279,6 +319,7 @@ pub fn convert_gguf_to_standalone_geru_with_options_overwrite(
                     threads,
                     source_manifest_sha256,
                     overwrite,
+                    &effective_mrl_dims,
                 )?;
             } else {
                 let onload_plan = geru_rt::gpu::repack::plan_onload_gpu_repack_with_options_ex2(
@@ -289,7 +330,7 @@ pub fn convert_gguf_to_standalone_geru_with_options_overwrite(
                     enable_smooth_wdown,
                     use_hadamard_2pass,
                 )?;
-                geru_rt::gpu::repack::write_standalone_gguf_geru_atomic_with_overwrite(
+                geru_rt::gpu::repack::write_standalone_gguf_geru_atomic_with_mrl_dims(
                     gguf_path,
                     output_path,
                     &model,
@@ -301,6 +342,7 @@ pub fn convert_gguf_to_standalone_geru_with_options_overwrite(
                     threads,
                     source_manifest_sha256,
                     overwrite,
+                    &effective_mrl_dims,
                 )?;
             }
             let out_file = geru_rt::fs_util::exclusive_read_open(output_path)
@@ -410,7 +452,7 @@ pub fn convert_gguf_to_standalone_geru_with_options_overwrite(
         context_length: u32::try_from(hp.context_length)
             .map_err(|_| "context_length overflows u32".to_string())?,
         pooling_type: pooling_str,
-        mrl_dims: Vec::new(),
+        mrl_dims: effective_mrl_dims,
         norm_plus_one: hp.norm_plus_one,
     };
 
@@ -455,6 +497,9 @@ pub fn convert_gguf_to_standalone_geru_with_options_overwrite(
     geru_rt::fs_util::tmp_sweep::sweep_stale_near(output_path);
 
     let mut flags = FLAG_TEXT_BACKBONE | FLAG_LAYER_GROUPED_4K;
+    if !text_spec.mrl_dims.is_empty() {
+        flags |= FLAG_MRL_SUPPORTED;
+    }
     let modality_mask = MODALITY_TEXT;
     let _ = crate::populate_gpu_dma_metadata(&plans, &mut kv_map, &mut flags)?;
     let fallback_layout = if profile == PackProfile::Unified {
