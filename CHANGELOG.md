@@ -4,6 +4,12 @@ Notable changes to GERu are recorded here. This project follows [Semantic Versio
 
 ## [Unreleased]
 
+## [0.1.15] - 2026-12-25
+
+### Added
+
+- Expanded unit and integration tests for Matryoshka (`--mrl`) output dimension bounds, sub-64 hidden sizes, C API parity, and GPU backend validation.
+
 ## [0.1.14] - 2026-12-24
 
 ### Added
@@ -119,7 +125,8 @@ Initial public pre-release.
 - `geru-pack` offline tool for converting local HuggingFace model directories into `.geru` files, along with `inspect`, `verify`, and `compare` commands.
 - Validated support on Windows and Linux (x86-64) with AMD AVX-512 CPUs and NVIDIA CUDA (RTX 4090, using a standard NVIDIA driver with no CUDA Toolkit needed to build) across `microsoft/harrier-oss-v1-0.6b`, `Qwen/Qwen3-Embedding-4B`, and `Qwen/Qwen3-Embedding-8B`.
 
-[Unreleased]: https://github.com/galidoc/geru/compare/v0.1.14...HEAD
+[Unreleased]: https://github.com/galidoc/geru/compare/v0.1.15...HEAD
+[0.1.15]: https://github.com/galidoc/geru/releases/tag/v0.1.15
 [0.1.14]: https://github.com/galidoc/geru/releases/tag/v0.1.14
 [0.1.13]: https://github.com/galidoc/geru/releases/tag/v0.1.13
 [0.1.12]: https://github.com/galidoc/geru/releases/tag/v0.1.12
