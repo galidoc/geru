@@ -930,3 +930,142 @@ fn test_error_paths_and_selectors_sanitized() {
     let sel_err = geru_rt::types::GpuDeviceSelector::parse("bad\x1b[31m\n").unwrap_err();
     assert!(!sel_err.contains('\x1b') && !sel_err.contains('\n'), "unsanitized selector error: {sel_err:?}");
 }
+
+#[test]
+fn test_mrl_bounds_and_cli_parity() {
+    let temp_dir = std::env::temp_dir();
+    let model_path = temp_dir.join(format!("geru_mrl_bounds_{}.gguf", std::process::id()));
+    let _ = std::fs::remove_file(&model_path);
+    geru_rt::generator::generate_canonical_gguf_v3(
+        &model_path,
+        geru_rt::generator::ModelArchPreset::MiniTest,
+        Some(1),
+        Some(128),
+    )
+    .expect("generate MiniTest GGUF");
+
+    let d_model = 128usize;
+    for bad_dim in [0usize, d_model + 1] {
+        let err = GeruEngine::open(
+            &model_path,
+            EngineConfig {
+                num_threads: 1,
+                device: DevicePreference::Cpu,
+                mrl_dim: Some(bad_dim),
+                ..Default::default()
+            },
+        )
+        .err()
+        .unwrap_or_else(|| panic!("GeruEngine::open must reject mrl_dim=Some({bad_dim})"));
+        assert!(matches!(err, GeruError::InvalidConfig(_)), "got {err:?}");
+    }
+
+    let mut engine = GeruEngine::open(
+        &model_path,
+        EngineConfig {
+            num_threads: 1,
+            device: DevicePreference::Cpu,
+            ..Default::default()
+        },
+    )
+    .expect("open MiniTest CPU engine");
+    let prefix_cache = engine
+        .build_prefix_cache("Instruction:")
+        .expect("build prefix cache");
+
+    for bad_dim in [0usize, d_model + 1] {
+        engine.config.mrl_dim = Some(bad_dim);
+        assert!(matches!(
+            engine.embed("hello"),
+            Err(GeruError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            engine.embed_batch(&["hello", ""]),
+            Err(GeruError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            engine.embed_with_prefix_cache(&prefix_cache, "suffix"),
+            Err(GeruError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            engine.embed_late_chunks(&["hello", " world"]),
+            Err(GeruError::InvalidConfig(_))
+        ));
+    }
+
+    let prompt = "Matryoshka dimension parity check";
+    for &valid_dim in &[32usize, 64usize, d_model] {
+        engine.config.mrl_dim = Some(valid_dim);
+        let (emb, _) = engine.embed(prompt).expect("embed valid MRL");
+        assert_eq!(emb.dim, valid_dim);
+        assert_eq!(emb.fp32.len(), valid_dim);
+        let norm: f32 = emb.fp32.iter().map(|&x| x * x).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-5, "norm={norm} for dim={valid_dim}");
+
+        let (batch_embs, _) = engine.embed_batch(&[prompt, "second"]).expect("batch valid MRL");
+        assert_eq!(batch_embs[0].fp32.len(), valid_dim);
+
+        let (pfx_emb, _) = engine
+            .embed_with_prefix_cache(&prefix_cache, "suffix")
+            .expect("prefix cache valid MRL");
+        assert_eq!(pfx_emb.fp32.len(), valid_dim);
+
+        let (late_embs, _) = engine
+            .embed_late_chunks(&["chunk one", "chunk two"])
+            .expect("late chunk valid MRL");
+        assert_eq!(late_embs[0].fp32.len(), valid_dim);
+    }
+
+    engine.config.mrl_dim = Some(32);
+    let (ref_32, _) = engine.embed(prompt).expect("reference MRL=32");
+
+    let geru_bin = env!("CARGO_BIN_EXE_geru");
+    let cli_ok = std::process::Command::new(geru_bin)
+        .arg("--model")
+        .arg(&model_path)
+        .arg("--prompt")
+        .arg(prompt)
+        .arg("--mrl")
+        .arg("32")
+        .arg("--json")
+        .arg("--device")
+        .arg("cpu")
+        .arg("--threads")
+        .arg("1")
+        .output()
+        .expect("run geru CLI with --mrl 32");
+    assert!(
+        cli_ok.status.success(),
+        "geru CLI --mrl 32 failed: {}",
+        String::from_utf8_lossy(&cli_ok.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&cli_ok.stdout).expect("parse geru --json output");
+    assert_eq!(parsed["dim"].as_u64(), Some(32));
+    let cli_vec: Vec<f32> = parsed["embedding"]
+        .as_array()
+        .expect("embedding JSON array")
+        .iter()
+        .map(|v| v.as_f64().expect("f64 element") as f32)
+        .collect();
+    assert_eq!(cli_vec.len(), 32);
+    let cli_norm: f32 = cli_vec.iter().map(|&x| x * x).sum::<f32>().sqrt();
+    assert!((cli_norm - 1.0).abs() < 1e-5, "cli_norm={cli_norm}");
+    let cos = cosine_similarity_f32(&ref_32.fp32, &cli_vec);
+    assert!(cos >= 0.999999, "CLI vs engine MRL=32 cosine={cos}");
+
+    let cli_bad = std::process::Command::new(geru_bin)
+        .arg("--model")
+        .arg(&model_path)
+        .arg("--prompt")
+        .arg(prompt)
+        .arg("--mrl")
+        .arg((d_model + 1).to_string())
+        .arg("--device")
+        .arg("cpu")
+        .output()
+        .expect("run geru CLI with out-of-bounds --mrl");
+    assert!(!cli_bad.status.success(), "CLI --mrl {} must exit non-zero", d_model + 1);
+
+    let _ = std::fs::remove_file(&model_path);
+}

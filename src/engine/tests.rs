@@ -641,3 +641,325 @@ fn extract_2d_f32_table_enforces_overflow_and_max_ram_cap() {
     let bytes = estimate_pinned_norms_ram_bytes(&[], &[], enc_globals_f32_elems(&enc));
     assert_eq!(bytes, ((64 + 1024 + 128) * 4) as u64);
 }
+
+fn write_minimal_test_geru_d32(path: &Path) {
+    use std::collections::BTreeMap;
+    use geru_format::{
+        GeneralMetadataSpec, GeruKvValue, GeruStreamingWriter, GeruTensorPlan,
+        ModalityDomain, StorageEncoding, TensorRole, TextModalitySpec, TokenizerMetadataSpec,
+        FLAG_LAYER_GROUPED_4K, FLAG_TEXT_BACKBONE, MODALITY_TEXT,
+    };
+
+    let d_model = 32usize;
+    let d_ffn = 64usize;
+    let n_heads = 2usize;
+    let n_kv_heads = 2usize;
+    let head_dim = 16usize;
+    let vocab_size = 8usize;
+
+    let mut kv = BTreeMap::new();
+    for (k, v) in (GeneralMetadataSpec {
+        architecture: "qwen3".to_string(),
+        name: "synthetic-d32-mrl".to_string(),
+        task: "embedding".to_string(),
+        source_format: "safetensors_bf16".to_string(),
+    })
+    .to_kv_entries()
+    {
+        kv.insert(k, v);
+    }
+    for (k, v) in (TextModalitySpec {
+        hidden_size: d_model as u32,
+        layer_count: 1,
+        head_count: n_heads as u32,
+        kv_head_count: n_kv_heads as u32,
+        head_dim: head_dim as u32,
+        ffn_size: d_ffn as u32,
+        rms_norm_eps: 1e-6,
+        rope_theta: 1_000_000.0,
+        context_length: 256,
+        pooling_type: "last".to_string(),
+        mrl_dims: Vec::new(),
+        norm_plus_one: false,
+    })
+    .to_kv_entries()
+    {
+        kv.insert(k, v);
+    }
+    for (k, v) in (TokenizerMetadataSpec {
+        model: "gpt2".to_string(),
+        pre_tokenizer: "qwen2".to_string(),
+        tokens: vec![
+            "a".into(),
+            "b".into(),
+            "c".into(),
+            "d".into(),
+            "e".into(),
+            "f".into(),
+            "g".into(),
+            "<|endoftext|>".into(),
+        ],
+        merges: Vec::new(),
+        token_types: vec![1, 1, 1, 1, 1, 1, 1, 3],
+        scores: Vec::new(),
+        bos_token_id: Some(7),
+        eos_token_id: Some(7),
+        unk_token_id: None,
+        pad_token_id: Some(7),
+        add_bos: false,
+        add_eos: true,
+    })
+    .to_kv_entries()
+    {
+        kv.insert(k, v);
+    }
+    kv.insert("text.vocab_size".to_string(), GeruKvValue::U32(vocab_size as u32));
+    kv.insert(
+        geru_format::keys::GERU_LAYOUT.to_string(),
+        GeruKvValue::String(geru_format::LAYOUT_GROUP128_STRICT.to_string()),
+    );
+
+    let ones_f32 = |n: usize| -> Vec<u8> {
+        let mut out = Vec::with_capacity(n * 4);
+        for _ in 0..n {
+            out.extend_from_slice(&1.0f32.to_le_bytes());
+        }
+        out
+    };
+    let blockq8_zeros = |in_d: usize, out_d: usize| -> Vec<u8> {
+        vec![0u8; crate::requant::q8_0_payload_len_checked(in_d, out_d).unwrap()]
+    };
+    let mut tok_embd = vec![0u8; d_model * vocab_size * 2];
+    let one_bf16 = 0x3F80u16.to_le_bytes();
+    for r in 0..vocab_size {
+        for c in 0..d_model {
+            let off = (r * d_model + c) * 2;
+            tok_embd[off..off + 2].copy_from_slice(&one_bf16);
+        }
+    }
+
+    let specs: Vec<(String, ModalityDomain, TensorRole, i32, StorageEncoding, Vec<u64>, Vec<u8>)> = vec![
+        (
+            "token_embd.weight".into(),
+            ModalityDomain::SharedGlobal,
+            TensorRole::TokenEmbd,
+            -1,
+            StorageEncoding::BF16,
+            vec![d_model as u64, vocab_size as u64],
+            tok_embd,
+        ),
+        (
+            "output_norm.weight".into(),
+            ModalityDomain::SharedGlobal,
+            TensorRole::OutputNorm,
+            -1,
+            StorageEncoding::F32,
+            vec![d_model as u64],
+            ones_f32(d_model),
+        ),
+        (
+            "blk.0.attn_norm.weight".into(),
+            ModalityDomain::TextBackbone,
+            TensorRole::AttnNorm,
+            0,
+            StorageEncoding::F32,
+            vec![d_model as u64],
+            ones_f32(d_model),
+        ),
+        (
+            "blk.0.attn_q_norm.weight".into(),
+            ModalityDomain::TextBackbone,
+            TensorRole::AttnQNorm,
+            0,
+            StorageEncoding::F32,
+            vec![head_dim as u64],
+            ones_f32(head_dim),
+        ),
+        (
+            "blk.0.attn_k_norm.weight".into(),
+            ModalityDomain::TextBackbone,
+            TensorRole::AttnKNorm,
+            0,
+            StorageEncoding::F32,
+            vec![head_dim as u64],
+            ones_f32(head_dim),
+        ),
+        (
+            "blk.0.ffn_norm.weight".into(),
+            ModalityDomain::TextBackbone,
+            TensorRole::FfnNorm,
+            0,
+            StorageEncoding::F32,
+            vec![d_model as u64],
+            ones_f32(d_model),
+        ),
+        (
+            "blk.0.attn_q.weight".into(),
+            ModalityDomain::TextBackbone,
+            TensorRole::AttnQ,
+            0,
+            StorageEncoding::Q8_0,
+            vec![d_model as u64, d_model as u64],
+            blockq8_zeros(d_model, d_model),
+        ),
+        (
+            "blk.0.attn_k.weight".into(),
+            ModalityDomain::TextBackbone,
+            TensorRole::AttnK,
+            0,
+            StorageEncoding::Q8_0,
+            vec![d_model as u64, d_model as u64],
+            blockq8_zeros(d_model, d_model),
+        ),
+        (
+            "blk.0.attn_v.weight".into(),
+            ModalityDomain::TextBackbone,
+            TensorRole::AttnV,
+            0,
+            StorageEncoding::Q8_0,
+            vec![d_model as u64, d_model as u64],
+            blockq8_zeros(d_model, d_model),
+        ),
+        (
+            "blk.0.attn_output.weight".into(),
+            ModalityDomain::TextBackbone,
+            TensorRole::AttnOut,
+            0,
+            StorageEncoding::Q8_0,
+            vec![d_model as u64, d_model as u64],
+            blockq8_zeros(d_model, d_model),
+        ),
+        (
+            "blk.0.ffn_gate.weight".into(),
+            ModalityDomain::TextBackbone,
+            TensorRole::FfnGate,
+            0,
+            StorageEncoding::Q8_0,
+            vec![d_model as u64, d_ffn as u64],
+            blockq8_zeros(d_model, d_ffn),
+        ),
+        (
+            "blk.0.ffn_up.weight".into(),
+            ModalityDomain::TextBackbone,
+            TensorRole::FfnUp,
+            0,
+            StorageEncoding::Q8_0,
+            vec![d_model as u64, d_ffn as u64],
+            blockq8_zeros(d_model, d_ffn),
+        ),
+        (
+            "blk.0.ffn_down.weight".into(),
+            ModalityDomain::TextBackbone,
+            TensorRole::FfnDown,
+            0,
+            StorageEncoding::Q8_0,
+            vec![d_ffn as u64, d_model as u64],
+            blockq8_zeros(d_ffn, d_model),
+        ),
+    ];
+
+    let plans: Vec<GeruTensorPlan> = specs
+        .iter()
+        .map(|(name, modality, role, layer_index, encoding, shape, _)| GeruTensorPlan {
+            name: name.clone(),
+            modality: *modality,
+            role: *role,
+            layer_index: *layer_index,
+            encoding: *encoding,
+            shape: shape.clone(),
+        })
+        .collect();
+
+    let mut writer = GeruStreamingWriter::begin(
+        path,
+        FLAG_TEXT_BACKBONE | FLAG_LAYER_GROUPED_4K,
+        MODALITY_TEXT,
+        [0x5B; 32],
+        &kv,
+        &plans,
+    )
+    .expect("begin d32 .geru");
+    for (name, _, _, _, _, _, payload) in &specs {
+        writer
+            .write_next_tensor(name, payload)
+            .expect("write d32 .geru tensor");
+    }
+    writer.finish().expect("finish d32 .geru");
+}
+
+#[test]
+fn mrl_dim_respects_embedding_length_below_64() {
+    let dir = std::env::temp_dir().join(format!("geru_mrl_d32_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let model_path = dir.join("d32.geru");
+    write_minimal_test_geru_d32(&model_path);
+
+    for bad_dim in [0usize, 33usize, 64usize] {
+        let err = GeruEngine::open(
+            &model_path,
+            EngineConfig {
+                num_threads: 1,
+                device: crate::types::DevicePreference::Cpu,
+                no_fast_per_row: true,
+                mrl_dim: Some(bad_dim),
+                ..Default::default()
+            },
+        )
+        .err()
+        .unwrap_or_else(|| panic!("expected open to reject mrl_dim={bad_dim}"));
+        assert!(matches!(err, GeruError::InvalidConfig(_)), "got {err:?}");
+    }
+
+    let mut engine = GeruEngine::open(
+        &model_path,
+        EngineConfig {
+            num_threads: 1,
+            device: crate::types::DevicePreference::Cpu,
+            no_fast_per_row: true,
+            ..Default::default()
+        },
+    )
+    .expect("open d32 engine");
+    assert_eq!(engine.scratchpad.d_model, 64);
+    assert_eq!(engine.effective_embedding_length(), 32);
+
+    let pfx = crate::cache::PinnedPrefixKvCache::new("a", &[0], 1, 2, 16);
+
+    for bad_dim in [0usize, 33usize, 64usize] {
+        engine.config.mrl_dim = Some(bad_dim);
+        assert!(matches!(engine.embed("ab"), Err(GeruError::InvalidConfig(_))));
+        assert!(matches!(
+            engine.embed_batch_budgeted(vec![vec![]]),
+            Err(GeruError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            engine.embed_with_prefix_cache(&pfx, "cd"),
+            Err(GeruError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            engine.embed_late_chunks(&[]),
+            Err(GeruError::InvalidConfig(_))
+        ));
+    }
+
+    for (mrl_opt, expected_len) in [(None, 32usize), (Some(16usize), 16usize)] {
+        engine.config.mrl_dim = mrl_opt;
+        let (batch, _) = engine
+            .embed_batch_budgeted(vec![vec![]])
+            .expect("empty-token batch returns d_mrl zero row");
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].dim, expected_len);
+        assert_eq!(batch[0].fp32.len(), expected_len);
+        assert_eq!(
+            engine
+                .config
+                .mrl_dim
+                .unwrap_or_else(|| engine.effective_embedding_length()),
+            expected_len
+        );
+    }
+
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}

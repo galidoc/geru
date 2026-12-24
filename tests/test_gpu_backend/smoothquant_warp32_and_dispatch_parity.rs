@@ -3505,6 +3505,101 @@ fn test_wdown_rot128_p2_quant_i8_parity() {
     }
 }
 
+#[test]
+fn test_gpu_mrl_out_of_bounds_rejected_and_valid_mrl_parity() {
+    let gguf_path = temp_test_path("gpu_mrl_bounds_and_parity.gguf");
+    generate_canonical_gguf_v3(&gguf_path, ModelArchPreset::MiniTest, Some(1), Some(128))
+        .expect("generate MiniTest GGUF");
+
+    let d_model = 128usize;
+    let bad_open_cfg = EngineConfig {
+        num_threads: 2,
+        device: DevicePreference::Gpu,
+        mrl_dim: Some(d_model + 1),
+        ..Default::default()
+    };
+    assert!(matches!(
+        GeruEngine::open(&gguf_path, bad_open_cfg),
+        Err(geru_rt::error::GeruError::InvalidConfig(_))
+    ));
+
+    let mut cpu_ref = GeruEngine::open(
+        &gguf_path,
+        EngineConfig {
+            num_threads: 2,
+            device: DevicePreference::Cpu,
+            ..Default::default()
+        },
+    )
+    .expect("open CPU reference");
+
+    let prompt = "GPU Matryoshka dimension parity test";
+
+    let check_backend = |eng: &mut GeruEngine, cpu_ref: &mut GeruEngine| {
+        if let Some(ref mut gpu) = eng.gpu {
+            assert!(matches!(
+                gpu.set_mrl_dim(Some(d_model + 1)),
+                Err(geru_rt::error::GeruError::InvalidConfig(_))
+            ));
+        } else {
+            panic!("expected GpuEngine");
+        }
+
+        for &mrl in &[32usize, 64usize, d_model] {
+            eng.config.mrl_dim = Some(mrl);
+            cpu_ref.config.mrl_dim = Some(mrl);
+            let (gpu_emb, _) = eng.embed(prompt).expect("GPU embed valid MRL");
+            let (cpu_emb, _) = cpu_ref.embed(prompt).expect("CPU embed valid MRL");
+            assert_eq!(gpu_emb.fp32.len(), mrl);
+            assert_eq!(cpu_emb.fp32.len(), mrl);
+            let gpu_norm: f32 = gpu_emb.fp32.iter().map(|&x| x * x).sum::<f32>().sqrt();
+            assert!((gpu_norm - 1.0).abs() < 1e-4, "gpu_norm={gpu_norm} mrl={mrl}");
+            let cos = cosine_similarity_f32(&cpu_emb.fp32, &gpu_emb.fp32);
+            assert!(cos >= 0.995, "backend={} mrl={mrl} cos={cos}", eng.active_backend());
+        }
+
+        eng.config.mrl_dim = Some(d_model + 1);
+        assert!(matches!(
+            eng.embed(prompt),
+            Err(geru_rt::error::GeruError::InvalidConfig(_))
+        ));
+    };
+
+    if VulkanContext::global().is_ok() {
+        let _g = EnvVarGuard::set("GERU_GPU_BACKEND", "vulkan");
+        let mut vk_eng = GeruEngine::open(
+            &gguf_path,
+            EngineConfig {
+                num_threads: 2,
+                device: DevicePreference::Gpu,
+                ..Default::default()
+            },
+        )
+        .expect("open Vulkan engine");
+        assert_eq!(vk_eng.active_backend(), "Vulkan");
+        check_backend(&mut vk_eng, &mut cpu_ref);
+    }
+
+    let want_vulkan = std::env::var("GERU_GPU_BACKEND")
+        .ok()
+        .is_some_and(|v| v.eq_ignore_ascii_case("vulkan"));
+    if !want_vulkan && geru_rt::gpu::cuda_backend::CudaContext::global().is_ok() {
+        let mut cu_eng = GeruEngine::open(
+            &gguf_path,
+            EngineConfig {
+                num_threads: 2,
+                device: DevicePreference::Cuda,
+                ..Default::default()
+            },
+        )
+        .expect("open CUDA engine");
+        assert_eq!(cu_eng.active_backend(), "CUDA");
+        check_backend(&mut cu_eng, &mut cpu_ref);
+    }
+
+    let _ = std::fs::remove_file(&gguf_path);
+}
+
 
 
 

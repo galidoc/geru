@@ -573,3 +573,96 @@ fn test_c_api_int8_dot_no_i32_overflow() {
         "got {sim}, expected {expected}"
     );
 }
+
+#[test]
+fn test_c_api_mrl_bounds_and_engine_parity() {
+    let model_path = std::env::temp_dir().join(format!(
+        "test_c_api_mrl_bounds_{}.gguf",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&model_path);
+    geru_rt::generator::generate_canonical_gguf_v3(
+        &model_path,
+        geru_rt::generator::ModelArchPreset::MiniTest,
+        Some(1),
+        Some(128),
+    )
+    .expect("generate MiniTest GGUF");
+    let model_path_c = CString::new(model_path.to_str().unwrap()).unwrap();
+    let prompt = "C API MRL bounds and parity";
+    let prompt_c = CString::new(prompt).unwrap();
+
+    let mut opts = geru_open_options_default();
+    opts.device_preference = GERU_DEVICE_CPU;
+    opts.num_threads = 1;
+    let mut handle: *mut c_void = ptr::null_mut();
+    assert_eq!(
+        geru_engine_open(model_path_c.as_ptr(), &opts, &mut handle),
+        GERU_SUCCESS
+    );
+    assert!(!handle.is_null());
+
+    // Out-of-bounds MRL dim (> d_model=128) must fail and populate geru_last_error_message()
+    let mut out_fp32 = vec![0.0f32; 256];
+    let mut written_len = 0usize;
+    let err_rc = geru_engine_embed(
+        handle,
+        prompt_c.as_ptr(),
+        129,
+        out_fp32.as_mut_ptr(),
+        out_fp32.len(),
+        &mut written_len,
+    );
+    assert_ne!(err_rc, GERU_SUCCESS);
+    assert_eq!(err_rc, GERU_ERR_INVALID_INPUT);
+    let err_ptr = geru_last_error_message();
+    assert!(!err_ptr.is_null());
+    // SAFETY: geru_last_error_message returns a valid NUL-terminated TLS CString pointer.
+    let err_msg = unsafe { CStr::from_ptr(err_ptr) }.to_str().unwrap();
+    assert!(
+        err_msg.contains("129") && err_msg.contains("128"),
+        "unexpected geru_last_error_message: {err_msg}"
+    );
+
+    // Valid MRL dims (32, 64) and 0 (full 128) must match GeruEngine CPU output
+    let mut rust_eng = geru_rt::engine::GeruEngine::open(
+        &model_path,
+        geru_rt::engine::EngineConfig {
+            num_threads: 1,
+            device: geru_rt::engine::DevicePreference::Cpu,
+            ..Default::default()
+        },
+    )
+    .expect("open GeruEngine CPU");
+
+    for &(c_mrl, rust_mrl, expected_len) in &[
+        (32usize, Some(32usize), 32usize),
+        (64usize, Some(64usize), 64usize),
+        (0usize, None, 128usize),
+    ] {
+        written_len = 0;
+        let rc = geru_engine_embed(
+            handle,
+            prompt_c.as_ptr(),
+            c_mrl,
+            out_fp32.as_mut_ptr(),
+            out_fp32.len(),
+            &mut written_len,
+        );
+        assert_eq!(rc, GERU_SUCCESS, "geru_engine_embed failed for c_mrl={c_mrl}");
+        assert_eq!(written_len, expected_len);
+
+        rust_eng.config.mrl_dim = rust_mrl;
+        let (rust_emb, _) = rust_eng.embed(prompt).expect("rust embed");
+        assert_eq!(rust_emb.fp32.len(), expected_len);
+        let max_diff = out_fp32[..written_len]
+            .iter()
+            .zip(rust_emb.fp32.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-6, "c_mrl={c_mrl} max_diff={max_diff}");
+    }
+
+    geru_engine_free(handle);
+    let _ = std::fs::remove_file(&model_path);
+}
