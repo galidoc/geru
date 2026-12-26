@@ -4,6 +4,12 @@ Notable changes to GERu are recorded here. This project follows [Semantic Versio
 
 ## [Unreleased]
 
+## [0.1.17] - 2026-12-27
+
+### Added
+
+- Scaffolded the `geru-server` workspace crate with CLI argument parsing, bind-address warnings, and constant-time bearer token validation.
+
 ## [0.1.16] - 2026-12-26
 
 ### Added
@@ -131,7 +137,8 @@ Initial public pre-release.
 - `geru-pack` offline tool for converting local HuggingFace model directories into `.geru` files, along with `inspect`, `verify`, and `compare` commands.
 - Validated support on Windows and Linux (x86-64) with AMD AVX-512 CPUs and NVIDIA CUDA (RTX 4090, using a standard NVIDIA driver with no CUDA Toolkit needed to build) across `microsoft/harrier-oss-v1-0.6b`, `Qwen/Qwen3-Embedding-4B`, and `Qwen/Qwen3-Embedding-8B`.
 
-[Unreleased]: https://github.com/galidoc/geru/compare/v0.1.16...HEAD
+[Unreleased]: https://github.com/galidoc/geru/compare/v0.1.17...HEAD
+[0.1.17]: https://github.com/galidoc/geru/releases/tag/v0.1.17
 [0.1.16]: https://github.com/galidoc/geru/releases/tag/v0.1.16
 [0.1.15]: https://github.com/galidoc/geru/releases/tag/v0.1.15
 [0.1.14]: https://github.com/galidoc/geru/releases/tag/v0.1.14
