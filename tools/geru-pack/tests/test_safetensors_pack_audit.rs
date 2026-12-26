@@ -2240,3 +2240,451 @@ fn test_pack_security_regressions_dup_json_dos_names_and_gguf_manifest() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_geru_pack_mrl_dims_cli_and_roundtrip() {
+    let dir = temp_test_dir("mrl_dims_cli");
+    let gguf_path = dir.join("minitest_128.gguf");
+    geru_rt::generator::generate_canonical_gguf_v3(
+        &gguf_path,
+        geru_rt::generator::ModelArchPreset::MiniTest,
+        Some(1),
+        Some(128),
+    )
+    .expect("generate MiniTest GGUF");
+
+    let fx = SyntheticHfFixture::build_with_dims(1, 128, 256, 4, 2, 32);
+    let hf_dir = dir.join("hf_128");
+    std::fs::create_dir_all(&hf_dir).unwrap();
+    fx.write_single_shard_hf_dir(&hf_dir);
+
+    let bin = env!("CARGO_BIN_EXE_geru-pack");
+
+    // GGUF and HF conversions with explicit --mrl-dims 32,64,128
+    let gguf_mrl_geru = dir.join("gguf_mrl.geru");
+    let hf_mrl_geru = dir.join("hf_mrl.geru");
+    for (src, dst) in [(&gguf_path, &gguf_mrl_geru), (&hf_dir, &hf_mrl_geru)] {
+        let out = std::process::Command::new(bin)
+            .arg("convert")
+            .arg(src)
+            .arg("-o")
+            .arg(dst)
+            .arg("--mrl-dims")
+            .arg("32,64,128")
+            .arg("--threads")
+            .arg("1")
+            .arg("--force")
+            .output()
+            .expect("run geru-pack convert with --mrl-dims");
+        assert!(
+            out.status.success(),
+            "geru-pack convert failed for {}: {}",
+            src.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("[32, 64, 128]"),
+            "expected configured MRL dims in convert summary, got:\n{stdout}"
+        );
+
+        let bytes = std::fs::read(dst).unwrap();
+        let view = GeruContainerView::parse_and_validate(&bytes).unwrap();
+        assert_ne!(
+            view.header().flags & geru_rt::format::FLAG_MRL_SUPPORTED,
+            0,
+            "FLAG_MRL_SUPPORTED must be set on {}",
+            dst.display()
+        );
+        let text_spec = geru_rt::format::TextModalitySpec::from_kv_map(view.kv()).unwrap();
+        assert_eq!(text_spec.mrl_dims, vec![32, 64, 128]);
+
+        let inspect_out = std::process::Command::new(bin)
+            .arg("inspect")
+            .arg(dst)
+            .output()
+            .expect("run geru-pack inspect");
+        assert!(inspect_out.status.success());
+        let inspect_stdout = String::from_utf8_lossy(&inspect_out.stdout);
+        assert!(
+            inspect_stdout.contains("FLAG_MRL_SUPPORTED")
+                && inspect_stdout.contains("mrl_supported=true")
+                && inspect_stdout.contains("[32, 64, 128]"),
+            "unexpected inspect output:\n{inspect_stdout}"
+        );
+    }
+
+    // Default conversions without --mrl-dims keep FLAG_MRL_SUPPORTED clear and text.mrl_dims empty
+    let gguf_def_geru = dir.join("gguf_default.geru");
+    let hf_def_geru = dir.join("hf_default.geru");
+    for (src, dst) in [(&gguf_path, &gguf_def_geru), (&hf_dir, &hf_def_geru)] {
+        let out = std::process::Command::new(bin)
+            .arg("convert")
+            .arg(src)
+            .arg("-o")
+            .arg(dst)
+            .arg("--threads")
+            .arg("1")
+            .arg("--force")
+            .output()
+            .expect("run geru-pack convert without --mrl-dims");
+        assert!(
+            out.status.success(),
+            "default geru-pack convert failed for {}: {}",
+            src.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let bytes = std::fs::read(dst).unwrap();
+        let view = GeruContainerView::parse_and_validate(&bytes).unwrap();
+        assert_eq!(
+            view.header().flags & geru_rt::format::FLAG_MRL_SUPPORTED,
+            0,
+            "FLAG_MRL_SUPPORTED must be clear on default {}",
+            dst.display()
+        );
+        let text_spec = geru_rt::format::TextModalitySpec::from_kv_map(view.kv()).unwrap();
+        assert!(text_spec.mrl_dims.is_empty());
+
+        let inspect_out = std::process::Command::new(bin)
+            .arg("inspect")
+            .arg(dst)
+            .output()
+            .expect("run geru-pack inspect on default");
+        assert!(inspect_out.status.success());
+        let inspect_stdout = String::from_utf8_lossy(&inspect_out.stdout);
+        assert!(
+            inspect_stdout.contains("mrl_supported=false") && inspect_stdout.contains("[]"),
+            "unexpected default inspect output:\n{inspect_stdout}"
+        );
+    }
+
+    // Reject mrl_dims exceeding hidden_size (128) or unsorted CLI input
+    let gguf_bad_err = geru_pack::gguf_convert::convert_gguf_to_standalone_geru_with_mrl_dims(
+        &gguf_path,
+        &dir.join("gguf_bad.geru"),
+        1,
+        PackProfile::Unified,
+        true,
+        true,
+        false,
+        false,
+        true,
+        &[32, 256],
+    )
+    .expect_err("GGUF conversion with mrl_dims > hidden_size must fail");
+    assert!(gguf_bad_err.contains("hidden_size"), "got: {gguf_bad_err}");
+
+    let hf_bad_err = geru_pack::hf_convert::convert_hf_to_standalone_geru_with_mrl_dims(
+        &hf_dir,
+        &dir.join("hf_bad.geru"),
+        1,
+        PackProfile::Unified,
+        true,
+        true,
+        false,
+        true,
+        &[32, 256],
+    )
+    .expect_err("HF conversion with mrl_dims > hidden_size must fail");
+    assert!(hf_bad_err.contains("hidden_size"), "got: {hf_bad_err}");
+
+    let bad_cli = std::process::Command::new(bin)
+        .arg("convert")
+        .arg(&gguf_path)
+        .arg("-o")
+        .arg(dir.join("bad_cli.geru"))
+        .arg("--mrl-dims")
+        .arg("64,32")
+        .arg("--force")
+        .output()
+        .expect("run geru-pack convert with unsorted --mrl-dims");
+    assert!(!bad_cli.status.success());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn patch_gguf_with_u32_array_kv(src_gguf: &Path, dst_gguf: &Path, key: &str, values: &[u32]) {
+    let raw = std::fs::read(src_gguf).expect("read source gguf");
+    assert!(raw.len() >= 24 && &raw[0..4] == b"GGUF");
+    let tensor_count = u64::from_le_bytes(raw[8..16].try_into().unwrap()) as usize;
+    let kv_count = u64::from_le_bytes(raw[16..24].try_into().unwrap());
+
+    let parsed = geru_rt::gguf::GgufModel::parse(std::io::Cursor::new(&raw)).expect("parse gguf");
+    let data_start = parsed.tensor_data_base_offset as usize;
+
+    let marker = {
+        let mut m = Vec::with_capacity(8 + 17);
+        m.extend_from_slice(&(17u64).to_le_bytes());
+        m.extend_from_slice(b"token_embd.weight");
+        m
+    };
+    let tensor_info_start = raw[24..data_start]
+        .windows(marker.len())
+        .position(|w| w == marker.as_slice())
+        .map(|rel| 24 + rel)
+        .expect("locate token_embd.weight in GGUF tensor info table");
+
+    let mut pos = tensor_info_start;
+    for _ in 0..tensor_count {
+        let name_len = u64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap()) as usize;
+        pos += 8 + name_len;
+        let n_dims = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4 + n_dims * 8 + 4 + 8;
+    }
+    let tensor_info_end = pos;
+
+    let mut kv_entry = Vec::new();
+    kv_entry.extend_from_slice(&(key.len() as u64).to_le_bytes());
+    kv_entry.extend_from_slice(key.as_bytes());
+    kv_entry.extend_from_slice(&9u32.to_le_bytes()); // GGUF_TYPE_ARRAY
+    kv_entry.extend_from_slice(&4u32.to_le_bytes()); // GGUF_TYPE_UINT32
+    kv_entry.extend_from_slice(&(values.len() as u64).to_le_bytes());
+    for &v in values {
+        kv_entry.extend_from_slice(&v.to_le_bytes());
+    }
+
+    let mut out = Vec::with_capacity(raw.len() + kv_entry.len() + 32);
+    out.extend_from_slice(&raw[..tensor_info_start]);
+    out[16..24].copy_from_slice(&(kv_count + 1).to_le_bytes());
+    out.extend_from_slice(&kv_entry);
+    out.extend_from_slice(&raw[tensor_info_start..tensor_info_end]);
+    let aligned_end = (out.len() + 31) & !31;
+    out.resize(aligned_end, 0);
+    out.extend_from_slice(&raw[data_start..]);
+    std::fs::write(dst_gguf, out).expect("write patched gguf");
+}
+
+fn write_cpu_fallback_gguf(path: &Path, mrl_dims: Option<(&str, &[u32])>) {
+    use std::io::Write;
+
+    let d_model = 48u32; // Not divisible by 32 -> exercises CPU conversion path in gguf_convert.rs
+    let d_ffn = 48u32;
+    let n_heads = 2u32;
+    let n_kv_heads = 2u32;
+    let head_dim = 24u32;
+    let vocab_size = 4u32;
+
+    let mut out = Vec::new();
+    let push_str = |buf: &mut Vec<u8>, s: &str| {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    };
+    let push_kv_str = |buf: &mut Vec<u8>, k: &str, v: &str| {
+        push_str(buf, k);
+        buf.extend_from_slice(&8u32.to_le_bytes()); // STRING
+        push_str(buf, v);
+    };
+    let push_kv_u32 = |buf: &mut Vec<u8>, k: &str, v: u32| {
+        push_str(buf, k);
+        buf.extend_from_slice(&4u32.to_le_bytes()); // UINT32
+        buf.extend_from_slice(&v.to_le_bytes());
+    };
+    let push_kv_f32 = |buf: &mut Vec<u8>, k: &str, v: f32| {
+        push_str(buf, k);
+        buf.extend_from_slice(&6u32.to_le_bytes()); // FLOAT32
+        buf.extend_from_slice(&v.to_le_bytes());
+    };
+    let push_kv_str_arr = |buf: &mut Vec<u8>, k: &str, vals: &[&str]| {
+        push_str(buf, k);
+        buf.extend_from_slice(&9u32.to_le_bytes()); // ARRAY
+        buf.extend_from_slice(&8u32.to_le_bytes()); // STRING
+        buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+        for s in vals {
+            push_str(buf, s);
+        }
+    };
+
+    let tensors: [(&str, Vec<u64>, u32, usize); 14] = [
+        ("token_embd.weight", vec![d_model as u64, vocab_size as u64], 0, (d_model * vocab_size * 4) as usize),
+        ("output_norm.weight", vec![d_model as u64], 0, (d_model * 4) as usize),
+        ("blk.0.attn_norm.weight", vec![d_model as u64], 0, (d_model * 4) as usize),
+        ("blk.0.attn_q.weight", vec![d_model as u64, d_model as u64], 0, (d_model * d_model * 4) as usize),
+        ("blk.0.attn_k.weight", vec![d_model as u64, d_model as u64], 0, (d_model * d_model * 4) as usize),
+        ("blk.0.attn_v.weight", vec![d_model as u64, d_model as u64], 0, (d_model * d_model * 4) as usize),
+        ("blk.0.attn_q_norm.weight", vec![head_dim as u64], 0, (head_dim * 4) as usize),
+        ("blk.0.attn_k_norm.weight", vec![head_dim as u64], 0, (head_dim * 4) as usize),
+        ("blk.0.attn_output.weight", vec![d_model as u64, d_model as u64], 0, (d_model * d_model * 4) as usize),
+        ("blk.0.ffn_norm.weight", vec![d_model as u64], 0, (d_model * 4) as usize),
+        ("blk.0.ffn_gate.weight", vec![d_model as u64, d_ffn as u64], 0, (d_model * d_ffn * 4) as usize),
+        ("blk.0.ffn_up.weight", vec![d_model as u64, d_ffn as u64], 0, (d_model * d_ffn * 4) as usize),
+        ("blk.0.ffn_down.weight", vec![d_ffn as u64, d_model as u64], 0, (d_ffn * d_model * 4) as usize),
+        ("output.weight", vec![d_model as u64, 1], 0, (d_model * 4) as usize),
+    ];
+
+    let kv_count = 16u64 + u64::from(mrl_dims.is_some());
+    out.extend_from_slice(b"GGUF");
+    out.extend_from_slice(&3u32.to_le_bytes());
+    out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    out.extend_from_slice(&kv_count.to_le_bytes());
+
+    push_kv_str(&mut out, "general.architecture", "qwen3");
+    push_kv_u32(&mut out, "qwen3.block_count", 1);
+    push_kv_u32(&mut out, "qwen3.embedding_length", d_model);
+    push_kv_u32(&mut out, "qwen3.feed_forward_length", d_ffn);
+    push_kv_u32(&mut out, "qwen3.attention.head_count", n_heads);
+    push_kv_u32(&mut out, "qwen3.attention.head_count_kv", n_kv_heads);
+    push_kv_u32(&mut out, "qwen3.attention.key_length", head_dim);
+    push_kv_f32(&mut out, "qwen3.attention.layer_norm_rms_epsilon", 1e-6);
+    push_kv_f32(&mut out, "qwen3.rope.freq_base", 1_000_000.0);
+    push_kv_u32(&mut out, "qwen3.context_length", 128);
+    push_kv_u32(&mut out, "general.alignment", 32);
+    push_kv_str(&mut out, "tokenizer.ggml.model", "gpt2");
+    push_kv_str_arr(&mut out, "tokenizer.ggml.tokens", &["a", "b", "c", "<|endoftext|>"]);
+    push_kv_str_arr(&mut out, "tokenizer.ggml.merges", &[]);
+    push_kv_u32(&mut out, "tokenizer.ggml.bos_token_id", 3);
+    push_kv_u32(&mut out, "tokenizer.ggml.eos_token_id", 3);
+    if let Some((k, vals)) = mrl_dims {
+        push_str(&mut out, k);
+        out.extend_from_slice(&9u32.to_le_bytes()); // ARRAY
+        out.extend_from_slice(&4u32.to_le_bytes()); // UINT32
+        out.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+        for &v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    let mut rel_off = 0u64;
+    for (name, dims, type_id, byte_len) in &tensors {
+        let aligned_off = (rel_off + 31) & !31;
+        push_str(&mut out, name);
+        out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        for &d in dims {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        out.extend_from_slice(&type_id.to_le_bytes());
+        out.extend_from_slice(&aligned_off.to_le_bytes());
+        rel_off = aligned_off + (*byte_len as u64);
+    }
+
+    let aligned_hdr = (out.len() + 31) & !31;
+    out.resize(aligned_hdr, 0);
+    let data_base = out.len();
+    let total_data = (rel_off as usize + 31) & !31;
+    out.resize(data_base + total_data, 0);
+    let mut f = std::fs::File::create(path).expect("create cpu fallback gguf");
+    f.write_all(&out).expect("write cpu fallback gguf");
+}
+
+#[test]
+fn test_gguf_metadata_mrl_dims_fallback_and_validation() {
+    let dir = temp_test_dir("gguf_meta_mrl_dims");
+    let base_gguf = dir.join("base.gguf");
+    geru_rt::generator::generate_canonical_gguf_v3(
+        &base_gguf,
+        geru_rt::generator::ModelArchPreset::MiniTest,
+        Some(1),
+        Some(128),
+    )
+    .expect("generate MiniTest GGUF");
+
+    let valid_gguf = dir.join("with_valid_mrl.gguf");
+    patch_gguf_with_u32_array_kv(&base_gguf, &valid_gguf, "qwen3.mrl_dims", &[32, 64, 128]);
+
+    // GPU/Unified repack paths inherit and validate GGUF metadata `mrl_dims`.
+    for (label, profile, use_hadamard, fast_per_row) in [
+        ("unified", PackProfile::Unified, true, true),
+        ("gpu", PackProfile::Gpu, false, false),
+    ] {
+        let out_geru = dir.join(format!("valid_{label}.geru"));
+        geru_pack::gguf_convert::convert_gguf_to_standalone_geru_with_mrl_dims(
+            &valid_gguf,
+            &out_geru,
+            1,
+            profile,
+            use_hadamard,
+            fast_per_row,
+            false,
+            false,
+            true,
+            &[],
+        )
+        .unwrap_or_else(|e| panic!("{label} valid metadata mrl_dims failed: {e}"));
+
+        let f = geru_rt::fs_util::exclusive_read_open(&out_geru).unwrap();
+        let mmap = geru_rt::memory::MemoryMappedModel::from_file(&f).unwrap();
+        let view = geru_rt::format::GeruContainerView::parse_and_validate(mmap.data()).unwrap();
+        assert_ne!(
+            view.header().flags & geru_rt::format::FLAG_MRL_SUPPORTED,
+            0,
+            "{label} should set FLAG_MRL_SUPPORTED from GGUF metadata"
+        );
+        let text_spec = geru_rt::format::TextModalitySpec::from_kv_map(view.kv()).unwrap();
+        assert_eq!(text_spec.mrl_dims, vec![32, 64, 128]);
+    }
+
+    // CPU conversion fallback path (non-32-aligned hidden_size=48) also inherits metadata `mrl_dims`.
+    let cpu_valid_gguf = dir.join("cpu_valid_mrl.gguf");
+    write_cpu_fallback_gguf(&cpu_valid_gguf, Some(("qwen3.mrl_dims", &[16, 32])));
+    let cpu_out_geru = dir.join("cpu_valid.geru");
+    geru_pack::gguf_convert::convert_gguf_to_standalone_geru_with_mrl_dims(
+        &cpu_valid_gguf,
+        &cpu_out_geru,
+        1,
+        PackProfile::Gpu,
+        false,
+        false,
+        false,
+        false,
+        true,
+        &[],
+    )
+    .expect("cpu fallback valid metadata mrl_dims");
+    {
+        let f = geru_rt::fs_util::exclusive_read_open(&cpu_out_geru).unwrap();
+        let mmap = geru_rt::memory::MemoryMappedModel::from_file(&f).unwrap();
+        let view = geru_rt::format::GeruContainerView::parse_and_validate(mmap.data()).unwrap();
+        assert_ne!(view.header().flags & geru_rt::format::FLAG_MRL_SUPPORTED, 0);
+        let text_spec = geru_rt::format::TextModalitySpec::from_kv_map(view.kv()).unwrap();
+        assert_eq!(text_spec.mrl_dims, vec![16, 32]);
+    }
+
+    // Invalid metadata mrl_dims (unsorted, zero, duplicate, > hidden_size) fail on both repack and CPU paths.
+    for (tag, bad_dims, bad_cpu_dims) in [
+        ("zero", vec![0u32, 64], vec![0u32, 32]),
+        ("unsorted", vec![64u32, 32], vec![32u32, 16]),
+        ("dup", vec![32u32, 32], vec![16u32, 16]),
+        ("oob", vec![32u32, 256], vec![16u32, 64]),
+    ] {
+        let bad_gguf = dir.join(format!("bad_{tag}.gguf"));
+        patch_gguf_with_u32_array_kv(&base_gguf, &bad_gguf, "qwen3.mrl_dims", &bad_dims);
+
+        for (label, profile, use_hadamard, fast_per_row) in [
+            ("unified", PackProfile::Unified, true, true),
+            ("gpu", PackProfile::Gpu, false, false),
+        ] {
+            let err = geru_pack::gguf_convert::convert_gguf_to_standalone_geru_with_mrl_dims(
+                &bad_gguf,
+                &dir.join(format!("bad_{tag}_{label}.geru")),
+                1,
+                profile,
+                use_hadamard,
+                fast_per_row,
+                false,
+                false,
+                true,
+                &[],
+            )
+            .expect_err(&format!("{tag} ({label}) invalid metadata mrl_dims must fail"));
+            assert!(!err.is_empty());
+        }
+
+        let bad_cpu_gguf = dir.join(format!("bad_cpu_{tag}.gguf"));
+        write_cpu_fallback_gguf(&bad_cpu_gguf, Some(("qwen3.mrl_dims", &bad_cpu_dims)));
+        let err = geru_pack::gguf_convert::convert_gguf_to_standalone_geru_with_mrl_dims(
+            &bad_cpu_gguf,
+            &dir.join(format!("bad_cpu_{tag}.geru")),
+            1,
+            PackProfile::Gpu,
+            false,
+            false,
+            false,
+            false,
+            true,
+            &[],
+        )
+        .expect_err(&format!("{tag} (cpu) invalid metadata mrl_dims must fail"));
+        assert!(!err.is_empty());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
