@@ -1,0 +1,30 @@
+[package]
+name = "geru-server"
+version.workspace = true
+edition = "2021"
+authors = ["Irsyad Aminuddin"]
+license = "MPL-2.0"
+repository = "https://github.com/galidoc/geru"
+homepage = "https://galidoc.com"
+description = "OpenAI-compatible HTTP/1.1 embeddings server for GERu"
+
+[lib]
+name = "geru_server"
+path = "src/lib.rs"
+
+
+[dependencies]
+geru = { path = "../..", default-features = false }
+geru-format = { path = "../../crates/geru-format" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http = "1"
+http-body-util = "0.1"
+bytes = "1"
+tokio = { version = "1", default-features = false, features = ["rt", "net", "signal", "time", "sync"] }
+base64 = "0.22"
+
+[lints]
+workspace = true
