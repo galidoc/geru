@@ -8,10 +8,12 @@
 pub mod auth;
 pub mod cli;
 pub mod http;
+pub mod server;
 pub mod worker;
 
 pub use cli::{
     is_loopback_host, parse_args_with_env, parse_cli_args, resolve_model_name,
     startup_bind_warning, ParseOutcome, ServerConfig,
 };
+pub use server::{bind_server, BoundServer, ServerRuntimeOptions};
 pub use worker::{spawn_worker, EmbedWorkerBackend, WorkerClient, WorkerThread};

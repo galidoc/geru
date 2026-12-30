@@ -12,6 +12,9 @@ description = "OpenAI-compatible HTTP/1.1 embeddings server for GERu"
 name = "geru_server"
 path = "src/lib.rs"
 
+[[bin]]
+name = "geru-server"
+path = "src/main.rs"
 
 [dependencies]
 geru = { path = "../..", default-features = false }
