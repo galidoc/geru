@@ -4,6 +4,12 @@ Notable changes to GERu are recorded here. This project follows [Semantic Versio
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-30
+
+### Added
+
+- Added the `geru-server` OpenAI-compatible HTTP/1.1 embeddings server (`/v1/embeddings`, `/v1/models`, `/health`) with bearer token auth, bounded worker queue, Matryoshka dimension support, and loopback integration tests.
+
 ## [0.1.20] - 2026-12-30
 
 ### Added
@@ -155,7 +161,8 @@ Initial public pre-release.
 - `geru-pack` offline tool for converting local HuggingFace model directories into `.geru` files, along with `inspect`, `verify`, and `compare` commands.
 - Validated support on Windows and Linux (x86-64) with AMD AVX-512 CPUs and NVIDIA CUDA (RTX 4090, using a standard NVIDIA driver with no CUDA Toolkit needed to build) across `microsoft/harrier-oss-v1-0.6b`, `Qwen/Qwen3-Embedding-4B`, and `Qwen/Qwen3-Embedding-8B`.
 
-[Unreleased]: https://github.com/galidoc/geru/compare/v0.1.20...HEAD
+[Unreleased]: https://github.com/galidoc/geru/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/galidoc/geru/releases/tag/v0.2.0
 [0.1.20]: https://github.com/galidoc/geru/releases/tag/v0.1.20
 [0.1.19]: https://github.com/galidoc/geru/releases/tag/v0.1.19
 [0.1.18]: https://github.com/galidoc/geru/releases/tag/v0.1.18
